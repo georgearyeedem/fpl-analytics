@@ -1,0 +1,210 @@
+version: 2
+
+models:
+  - name: brnz__players
+    description: >
+      One row per player, flattened from the latest bootstrap-static snapshot's `elements`
+      array. Deduplicated to the latest fetch — always reflects current state, not history.
+    columns:
+      - name: player_id
+        description: FPL player ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_id
+        description: FK to brnz__teams.team_id.
+        tests:
+          - not_null
+      - name: defensive_contribution
+        description: >
+          Season-cumulative count of defensive actions (clearances, blocks, interceptions,
+          tackles, and for MID/FWD also ball recoveries) that counted toward the FPL 2026/27
+          defensive contribution points mechanic. Not the same as the per-match 2-point
+          threshold itself (10 for DEF, 12 for MID/FWD) — see project memory for the full rule.
+      - name: penalties_order
+        description: >
+          1 = primary penalty taker for their club, 2 = backup, etc; null = not on penalty
+          duty. Live current-season squad-role info from the API, not a season-cumulative stat.
+
+  - name: brnz__teams
+    description: One row per Premier League team, flattened from the latest bootstrap-static snapshot.
+    columns:
+      - name: team_id
+        description: FPL team ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__events
+    description: One row per gameweek, flattened from the latest bootstrap-static snapshot.
+    columns:
+      - name: event_id
+        description: FPL gameweek number (1-38).
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__fixtures
+    description: One row per fixture, flattened from the latest fixtures snapshot.
+    columns:
+      - name: fixture_id
+        description: FPL fixture ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__positions
+    description: >
+      One row per player position (GKP/DEF/MID/FWD), flattened from the latest
+      bootstrap-static snapshot's `element_types` array.
+    columns:
+      - name: element_type_id
+        description: FPL position ID (1=GKP, 2=DEF, 3=MID, 4=FWD).
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__player_gameweek_history
+    description: >
+      One row per player per current-season gameweek, flattened from each player's latest
+      element-summary snapshot's `history` array. Correctly empty until GW1 is played.
+    columns:
+      - name: player_id
+        description: FK to brnz__players.player_id.
+        tests:
+          - not_null
+      - name: gameweek
+        description: FPL gameweek number this row's stats were recorded in.
+        tests:
+          - not_null
+    tests:
+      # composite-key uniqueness on (player_id, gameweek) via dbt's built-in `unique` test's
+      # SQL-expression form, instead of adding dbt_utils for one test
+      - unique:
+          column_name: "player_id || '-' || gameweek"
+
+  - name: brnz__player_snapshot_history
+    description: >
+      One row per player per ingestion snapshot (every fetch kept, not deduped to latest) —
+      the source for tracking price/ownership movement over time.
+    columns:
+      - name: player_id
+        description: FK to brnz__players.player_id.
+        tests:
+          - not_null
+      - name: fetched_at
+        description: Timestamp this snapshot's bootstrap-static fetch was landed at.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "player_id || '-' || fetched_at"
+
+  - name: brnz__my_team
+    description: >
+      Single-row team summary, flattened from the latest entry snapshot. Personal data
+      (scripts/ingestion/ingest_team.py, FPL_TEAM_ID from .env), not shared/public.
+    columns:
+      - name: team_id
+        description: FPL team (entry) ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__my_team_season_history
+    description: >
+      One row per season this manager has played, flattened from the latest entry_history
+      snapshot's `past` array.
+    columns:
+      - name: season_name
+        description: e.g. "2025/26".
+        tests:
+          - unique
+          - not_null
+
+  - name: brnz__my_team_gameweek_history
+    description: >
+      One row per gameweek already played this season, flattened from the latest
+      entry_history snapshot's `current` array. Correctly empty until GW1 is played.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "team_id || '-' || gameweek"
+
+  - name: brnz__my_team_transfers
+    description: >
+      One row per transfer ever made, flattened from the latest entry_transfers snapshot.
+      Correctly empty until the first transfer is made. Field names corroborated against a
+      real community project, not directly observed from a live payload — see inline comment.
+    columns:
+      - name: player_in_id
+        description: FK to brnz__players.player_id — the player transferred in.
+      - name: player_out_id
+        description: FK to brnz__players.player_id — the player transferred out.
+
+  - name: brnz__my_team_picks
+    description: >
+      One row per player per gameweek squad selection, flattened from entry_picks. Only
+      gameweeks already played get landed at all, so this is correctly empty until GW1.
+      Field names corroborated against a real community project, not directly observed from a
+      live payload — see inline comment.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+      - name: player_id
+        description: FK to brnz__players.player_id.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "team_id || '-' || gameweek || '-' || player_id"
+
+unit_tests:
+  - name: test_brnz__players_uses_latest_snapshot_only
+    description: >
+      brnz__players dedups to the most recently fetched bootstrap-static snapshot — an older
+      snapshot's stale price for the same player must not leak through.
+    model: brnz__players
+    given:
+      - input: source('bronze', 'bootstrap_static')
+        rows:
+          - fetched_at: "2026-08-01 00:00:00+00"
+            payload: '{"elements": [{"id": 1, "now_cost": 50}]}'
+          - fetched_at: "2026-08-02 00:00:00+00"
+            payload: '{"elements": [{"id": 1, "now_cost": 55}]}'
+    expect:
+      rows:
+        - player_id: 1
+          now_cost: 55
+
+  - name: test_brnz__player_gameweek_history_dedups_per_player
+    description: >
+      brnz__player_gameweek_history takes each player's own latest element-summary snapshot
+      independently — player 2's newer snapshot must not affect player 1's output, and vice versa.
+    model: brnz__player_gameweek_history
+    given:
+      - input: source('bronze', 'element_summary')
+        rows:
+          - player_id: 1
+            fetched_at: "2026-08-01 00:00:00+00"
+            payload: '{"history": [{"round": 1, "total_points": 2}]}'
+          - player_id: 1
+            fetched_at: "2026-08-02 00:00:00+00"
+            payload: '{"history": [{"round": 1, "total_points": 9}]}'
+          - player_id: 2
+            fetched_at: "2026-08-01 12:00:00+00"
+            payload: '{"history": [{"round": 1, "total_points": 4}]}'
+    expect:
+      rows:
+        - player_id: 1
+          gameweek: 1
+          total_points: 9
+        - player_id: 2
+          gameweek: 1
+          total_points: 4

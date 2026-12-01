@@ -1,0 +1,14 @@
+fpl_analytics:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      # 127.0.0.1, not "localhost" - see scripts/config.py comment for why (IPv6
+      # resolution flakiness on this Windows machine causes intermittent hangs).
+      host: "{{ env_var('POSTGRES_HOST', '127.0.0.1') }}"
+      port: "{{ env_var('POSTGRES_PORT', '5432') | int }}"
+      user: "{{ env_var('POSTGRES_USER', 'fpl_user') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'fpl_password') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'fpl_analytics') }}"
+      schema: public
+      threads: 4

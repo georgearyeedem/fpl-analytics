@@ -1,0 +1,153 @@
+title: Predicted vs actual
+notes: >
+  Per-gameweek check of how the projections held up - your real squad
+  (rpt__my_squad_predicted_vs_actual) and the optimizer account
+  (rpt__optimizer_predicted_vs_actual). Only played gameweeks are shown.
+source: fpl
+
+variables:
+  gameweek:
+    input: select
+    options:
+      query: played_gameweeks
+
+queries:
+  played_gameweeks: |
+    SELECT DISTINCT gameweek
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE actual_effective_points IS NOT NULL
+    ORDER BY gameweek DESC
+
+  squad_by_gw: |
+    SELECT
+        gameweek,
+        SUM(predicted_effective_points) AS predicted,
+        SUM(actual_effective_points) AS actual,
+        SUM(actual_effective_points) - SUM(predicted_effective_points) AS difference
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE actual_effective_points IS NOT NULL
+    GROUP BY gameweek
+    ORDER BY gameweek
+
+  squad_trend: |
+    SELECT 'GW' || gameweek AS gw, gameweek, 'Predicted' AS series, SUM(predicted_effective_points) AS points
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE actual_effective_points IS NOT NULL
+    GROUP BY gameweek
+    UNION ALL
+    SELECT 'GW' || gameweek, gameweek, 'Actual', SUM(actual_effective_points)
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE actual_effective_points IS NOT NULL
+    GROUP BY gameweek
+    ORDER BY 2, 3
+
+  optimizer_trend: |
+    SELECT 'GW' || gameweek AS gw, gameweek, 'Predicted' AS series, predicted_points AS points
+    FROM {{ ref('rpt__optimizer_predicted_vs_actual') }}
+    WHERE actual_points_after_hits IS NOT NULL
+    UNION ALL
+    SELECT 'GW' || gameweek, gameweek, 'Actual (after hits)', actual_points_after_hits
+    FROM {{ ref('rpt__optimizer_predicted_vs_actual') }}
+    WHERE actual_points_after_hits IS NOT NULL
+    ORDER BY 2, 3
+
+  selected_gw_kpis: |
+    SELECT predicted, actual, difference
+    FROM {{ queries.squad_by_gw }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+
+  player_detail: |
+    SELECT
+        web_name,
+        position_short,
+        team_name,
+        predicted_is_captain,
+        predicted_effective_points,
+        actual_effective_points,
+        points_difference
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+      AND actual_effective_points IS NOT NULL
+      AND (predicted_effective_points <> 0 OR actual_effective_points <> 0)
+    ORDER BY points_difference
+
+charts:
+  k_predicted:
+    label: Squad predicted
+    query: selected_gw_kpis
+    type: kpi
+    value: predicted
+    style:
+      value:
+        format: .1f
+  k_actual:
+    label: Squad actual
+    query: selected_gw_kpis
+    type: kpi
+    value: actual
+  k_difference:
+    label: Actual minus predicted
+    query: selected_gw_kpis
+    type: kpi
+    value: difference
+    style:
+      value:
+        format: +.1f
+
+  squad_trend_chart:
+    title: Your squad - predicted vs actual by gameweek
+    query: squad_trend
+    type: line
+    x: gw
+    y: points
+    color: series
+    height: 280
+
+  optimizer_trend_chart:
+    title: Optimizer account - predicted vs actual by gameweek
+    query: optimizer_trend
+    type: line
+    x: gw
+    y: points
+    color: series
+    height: 280
+
+  player_miss_chart:
+    title: Per-player miss, selected gameweek (actual minus predicted)
+    query: player_detail
+    type: bar
+    x: web_name
+    y: points_difference
+    sort:
+      by: points_difference
+      order: asc
+    height: 360
+    style:
+      orientation: horizontal
+
+  player_table:
+    title: Player detail, selected gameweek
+    query: player_detail
+    type: table
+    style:
+      columns:
+        web_name: {label: Player}
+        position_short: {label: Pos}
+        team_name: {label: Team}
+        predicted_is_captain: {label: Captain}
+        predicted_effective_points: {label: Predicted, format: .1f, align: right}
+        actual_effective_points: {label: Actual, format: integer, align: right}
+        points_difference: {label: Diff, format: +.1f, align: right}
+
+rows:
+  - cols: [k_predicted, k_actual, k_difference]
+  - cols:
+      - width: "50%"
+        rows: [squad_trend_chart]
+      - width: "50%"
+        rows: [optimizer_trend_chart]
+  - cols:
+      - width: "45%"
+        rows: [player_miss_chart]
+      - width: "55%"
+        rows: [player_table]

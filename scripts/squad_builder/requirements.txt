@@ -1,0 +1,5 @@
+# Deps for scripts/squad_builder/api.py, on top of the project's own requirements.txt
+# (psycopg2-binary, python-dotenv, pulp - the last needed because api.py imports
+# optimize_squad.py's shared constraints).
+fastapi
+uvicorn[standard]

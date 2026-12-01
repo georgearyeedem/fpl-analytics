@@ -1,0 +1,19 @@
+version: 2
+
+snapshots:
+  - name: my_squad_projected_snapshot
+    description: >
+      SCD2 snapshot of rpt__my_squad_projected's player-level GW-specific prediction,
+      added 2026-08-19 ahead of GW1 (2026-08-21). See the snapshot's own inline comment
+      for why this needs to be historized at all (rpt__my_squad_projected always shows
+      only the live "next gameweek" prediction, with no permanent record — the moment a
+      gameweek is played, that prediction would otherwise be silently lost before it could
+      ever be compared against the real result). check_cols strategy keyed on
+      next_gw_number ensures a new version is captured every week regardless of whether
+      anything else about a player's projection changed. Feeds
+      gold_marts.rpt__my_squad_predicted_vs_actual. Explicitly tagged 'daily' in its own
+      config (dbt_project.yml's project-wide +tags: ["daily"] only applies under models:,
+      not snapshots:). Since 2026-09-16 it is excluded from the main daily `dbt build` and
+      run as its own step after compute_my_squad_effective_points.py (run_pipeline.ps1 and
+      the Airflow DAG's snapshot_my_squad task) — rpt__my_squad_projected joins that script's
+      output table, so snapshotting inside the main build captured stale effective points.

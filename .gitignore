@@ -1,0 +1,28 @@
+# Python virtual environment
+.venv/
+
+# Local environment overrides (may contain real credentials)
+.env
+
+# Fallback destination for scripts/backup/backup_db.ps1 when BACKUP_DIR isn't set — contains
+# personal data (bronze.entry* tables), never committed. Real backups go to BACKUP_DIR
+# (synced elsewhere, e.g. iCloud) instead.
+backups/
+
+# dbt artifacts
+target/
+dbt_packages/
+logs/
+.user.yml
+
+# Python/lint caches
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+.sqlfluff_cache/
+
+.DS_Store
+
+# Inputs pulled by scripts/analysis/fetch_data.sh (FPL picks + warehouse extracts) - re-fetchable, not source.
+analysis_data/

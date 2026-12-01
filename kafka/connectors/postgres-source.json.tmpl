@@ -1,0 +1,22 @@
+{
+  "name": "fpl-postgres-source",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "${POSTGRES_USER}",
+    "database.password": "${POSTGRES_PASSWORD}",
+    "database.dbname": "${POSTGRES_DB}",
+    "topic.prefix": "fpl",
+    "plugin.name": "pgoutput",
+    "slot.name": "fpl_debezium",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "${BRONZE_SCHEMA}.bootstrap_static,${BRONZE_SCHEMA}.fixtures,${BRONZE_SCHEMA}.element_summary",
+    "column.include.list": "${BRONZE_SCHEMA}.bootstrap_static.id,${BRONZE_SCHEMA}.bootstrap_static.fetched_at,${BRONZE_SCHEMA}.bootstrap_static.payload,${BRONZE_SCHEMA}.fixtures.id,${BRONZE_SCHEMA}.fixtures.fetched_at,${BRONZE_SCHEMA}.fixtures.payload,${BRONZE_SCHEMA}.element_summary.id,${BRONZE_SCHEMA}.element_summary.player_id,${BRONZE_SCHEMA}.element_summary.fetched_at,${BRONZE_SCHEMA}.element_summary.payload",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "true",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+    "tombstones.on.delete": "false"
+  }
+}

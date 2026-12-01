@@ -1,0 +1,9 @@
+# dbt Charts project config (trial, 2026-09-16) - boards live in charts/ and query dbt
+# models via ref(). Connection reuses the existing dbt profile; profiles.yml sits one level
+# up at the repo root, same as for dbt itself.
+sources:
+  fpl:
+    type: dbt_profile
+    profile: fpl_analytics
+    target: dev
+    profiles_dir: ..

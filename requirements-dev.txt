@@ -1,0 +1,7 @@
+# Linting/testing tools, kept separate from requirements.txt (which scripts/ actually needs at
+# runtime). Install with: pip install -r requirements-dev.txt
+
+ruff
+pytest
+sqlfluff
+sqlfluff-templater-dbt

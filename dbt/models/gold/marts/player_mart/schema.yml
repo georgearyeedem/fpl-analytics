@@ -1,0 +1,194 @@
+version: 2
+
+models:
+  - name: rpt__price_change_watch
+    description: >
+      Players whose ownership/transfer momentum suggests a price move is close, before the
+      price has actually moved. Fully meaningful pre-GW1 — runs off real ingestion snapshots.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - unique
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: GKP/DEF/MID/FWD.
+      - name: price
+        description: Current price (£m), from the same snapshot this row's watch_status was computed against.
+      - name: selected_by_percent
+        description: Percentage of FPL squads currently owning this player, as of the latest snapshot.
+      - name: ownership_change
+        description: >
+          Change in selected_by_percent since this player's immediately-preceding ingestion
+          snapshot (not since some fixed baseline).
+      - name: net_transfers_event
+        description: transfers_in_event minus transfers_out_event for the current gameweek, per the FPL API.
+      - name: cost_change_event
+        description: >
+          Net price change since the current gameweek started, per the FPL API — resets each
+          gameweek, unlike price_change_direction which is diffed fetch-to-fetch.
+      - name: days_since_last_fetch
+        description: >
+          Gap in days between this snapshot and the player's own previous snapshot. Large gaps
+          mean price/ownership_change span more time than a single day — check before reading
+          a big change as "happened yesterday."
+      - name: is_in_my_team
+        description: >
+          Whether this player was in my most recent gameweek's squad
+          (my_team_mart.rpt__my_current_squad) — see rpt__best_differentials' inline comment
+          for why it's correctly false for everyone pre-GW1.
+      - name: watch_status
+        description: >
+          rise/fall if the price has already moved since the last snapshot; rising_candidate/
+          falling_candidate if ownership and net transfers are both trending the same direction
+          but the price hasn't moved yet; stable otherwise.
+
+  - name: rpt__best_differentials
+    description: >
+      High current-season form, low ownership. Correctly empty until GW1 — form is 0 for
+      every player pre-season, not a stale carryover.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - unique
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: GKP/DEF/MID/FWD.
+      - name: price
+        description: Current price (£m).
+      - name: form
+        description: >
+          FPL's rolling average points over recent matches. Correctly 0 for every player until
+          GW1 results are finalized — this view is empty until then by design.
+      - name: selected_by_percent
+        description: Percentage of FPL squads currently owning this player. Filtered to under 10% here.
+      - name: total_points
+        description: >
+          Shown for reference only — stale pre-GW1 (carries over last season's final total,
+          see dim__players' inline comment). Not used in this view's filter/sort.
+      - name: is_in_my_team
+        description: >
+          Whether this player was in my most recent gameweek's squad
+          (my_team_mart.rpt__my_current_squad). Correctly false for everyone pre-GW1 — an FPL
+          API limitation (picks aren't published before a gameweek is played), not a
+          modeling gap.
+
+  - name: rpt__captaincy_comparison
+    description: >
+      Attacking players (MID/FWD) paired with their next gameweek's fixture, ranked by an
+      explicit captaincy_score/captaincy_rank (see inline model comment for the formula and
+      its caveats — a starting heuristic, not a tuned prediction model).
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: MID or FWD (this view is restricted to attacking positions).
+      - name: price
+        description: Current price (£m).
+      - name: form
+        description: >
+          FPL's rolling average points over recent matches. Correctly 0 for every player
+          pre-GW1 — see recency_signal for the value actually used in captaincy_score.
+      - name: points_per_game
+        description: >
+          Points-per-match rate. Pre-GW1 this reflects last season (not yet reset by the API);
+          post-GW1 it reflects the current season. Used as the pre-GW1 fallback in
+          recency_signal specifically because it's a rate, not a cumulative total like
+          total_points, so it doesn't unfairly favour players who logged more minutes.
+      - name: total_points
+        description: >
+          Shown for reference only — stale pre-GW1 (see dim__players' inline comment). Not
+          used in captaincy_score (points_per_game is used instead, deliberately).
+      - name: penalties_order
+        description: >
+          1 = primary penalty taker for their club; null = not on penalty duty. Live
+          current-season squad-role info — see is_penalty_taker/penalty_bonus.
+      - name: defensive_contribution_per_90
+        description: >
+          Defensive actions per 90 minutes. Stale pre-GW1 (reflects last season's rate until
+          real minutes accumulate) — see meets_defensive_contribution_threshold/defensive_bonus.
+      - name: opponent_name
+        description: The opponent this player's team faces in the next gameweek.
+      - name: is_home
+        description: True if this player's team is at home for the next gameweek's fixture.
+      - name: fixture_difficulty
+        description: >
+          FPL's own 1 (easiest) to 5 (hardest) difficulty rating for this specific fixture,
+          already accounting for the opponent's strength and home/away.
+      - name: recency_signal
+        description: >
+          COALESCE(NULLIF(form, 0), points_per_game) — the "how good is this player right now"
+          input to captaincy_score. Live form once GW1 data exists; last season's per-game rate
+          before that.
+      - name: is_penalty_taker
+        description: True if penalties_order = 1 (this player's club's primary penalty taker).
+      - name: meets_defensive_contribution_threshold
+        description: >
+          True if defensive_contribution_per_90 already clears the real FPL 12-per-match
+          threshold for MID/FWD defensive contribution points (12+ combined clearances,
+          blocks, interceptions, tackles, and ball recoveries).
+      - name: penalty_bonus
+        description: +2 to captaincy_score if is_penalty_taker, else 0.
+      - name: defensive_bonus
+        description: +2 to captaincy_score if meets_defensive_contribution_threshold, else 0 — sized to match the real in-game point value.
+      - name: captaincy_score
+        description: >
+          Heuristic score: (recency_signal * 2) + (6 - fixture_difficulty) + penalty_bonus +
+          defensive_bonus. Higher is better. Not a points prediction — a ranking aid. Extra,
+          more reliable scoring avenues (penalties, defensive contribution) increase appeal
+          beyond raw current form.
+      - name: captaincy_rank
+        description: 1 = the strongest conventional captaincy pick by captaincy_score, ties share a rank.
+        tests:
+          - not_null
+
+  - name: rpt__transfer_targets
+    description: >
+      All available players ranked by points_per_million — filter by price yourself when
+      querying (no budget baked in). points_per_million is stale pre-GW1.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - unique
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: GKP/DEF/MID/FWD.
+      - name: price
+        description: Current price (£m) — filter on this yourself, e.g. WHERE price <= 6.5, no budget is baked into this view.
+      - name: total_points
+        description: >
+          Shown for reference only — stale pre-GW1 (carries over last season's final total,
+          see dim__players' inline comment).
+      - name: points_per_million
+        description: >
+          total_points / price. The primary sort for this view. NOT meaningful pre-GW1 for the
+          same reason total_points isn't — self-corrects once GW1 data lands.
+      - name: selected_by_percent
+        description: Percentage of FPL squads currently owning this player.
+      - name: status
+        description: Player availability code (a/i/d/s) — see dim__players for the full meaning.
+      - name: is_in_my_team
+        description: >
+          Whether this player was in my most recent gameweek's squad — filter with
+          WHERE NOT is_in_my_team to exclude players you already own. Correctly false for
+          everyone pre-GW1 (see rpt__best_differentials' inline comment for why).

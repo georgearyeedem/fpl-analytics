@@ -1,0 +1,67 @@
+version: 2
+
+sources:
+  - name: app_state
+    schema: public
+    tables:
+      - name: draft_squads
+        description: >
+          Saved draft squads (id, name, is_active, created_at), written by the squad-builder
+          app (scripts/squad_builder/api.py), not dbt - one row per squad you've drafted.
+          Exactly one row has is_active = true at a time (enforced by a partial unique index
+          on the table, not just application logic) - that's the squad int_active_squad and
+          everything downstream of it reads. Replaces seeds/my_squad.csv (Phase 11,
+          2026-08-20); a static CSV could not hold several drafts.
+      - name: draft_squad_players
+        description: >
+          One row per player per draft squad (squad_id, player_id, is_starting, is_captain,
+          is_vice_captain, bench_order) - same shape seeds/my_squad.csv used to have, now
+          scoped per squad_id instead of being a single global list. Written by the
+          squad-builder app, not dbt.
+  - name: gold_external
+    schema: gold_marts
+    tables:
+      - name: rpt__optimizer_squad_pick
+        description: >
+          The squad optimizer's pick per gameweek (scripts/optimizer/optimize_squad.py,
+          write_to_db()) - the 15-man squad, starting XI, captain, and vice-captain that
+          maximizes projected points under real budget/formation constraints. Keyed by
+          (player_id, gameweek) - added 2026-08-19, now scheduled alongside dbt build in
+          both run_pipeline.ps1 and the Airflow fpl_pipeline DAG - so each week's run
+          accumulates its own row set (DELETE + INSERT scoped to that gameweek) instead
+          of overwriting the previous run, making a week-to-week "what did the optimizer
+          pick" comparison possible. Deliberately NOT a dbt model - dbt can't run a MILP
+          solver, so this is the one table in gold_marts populated by a script writing
+          directly to Postgres rather than by `dbt build`. Documented as a source (not a
+          model) for that reason - dbt docs should still know it exists even though dbt
+          doesn't own it. Compare against gold_marts.rpt__my_squad_projected (your own
+          picks) for a direct model-vs-you check.
+          Since 2026-09-23 this holds only the optimizer's own suggestion, rewritten by every
+          scheduled run; a pick shaped by hand goes to rpt__optimizer_planned_squad instead
+          (see optimize_squad.py's PICK_TABLE/PLANNED_TABLE).
+        columns:
+          - name: budget
+            description: >
+              The budget the pick was solved against. Defaults (since 2026-09-22) to the
+              AI team's real sell value plus bank rather than a flat 100.0m, which the AI
+              team couldn't actually spend.
+      - name: rpt__optimizer_planned_squad
+        description: >
+          Your planned squad per gameweek - a pick shaped by hand with optimize_squad.py
+          --include/--exclude/--plan (added 2026-09-23). Same columns as
+          rpt__optimizer_squad_pick, but the scheduled run never writes here, so a planned
+          squad (e.g. a wildcard chosen weeks before its deadline) survives while the daily
+          suggestion keeps updating. Created on the first planned write. The squad builder's
+          GET /api/planned-squad joins it to today's rpt__player_projected_points, so its
+          points stay current even though its players are fixed.
+      - name: rpt__my_squad_effective_points
+        description: >
+          Your real squad's (seeds/my_squad.csv) substitution-aware expected effective
+          points (scripts/optimizer/compute_my_squad_effective_points.py, added
+          2026-08-19) - one row per player, refreshed each run, keyed by player_id
+          only (no gameweek key - it's an upstream input to rpt__my_squad_projected,
+          historized downstream by that view's own dbt snapshot, the same relationship
+          rpt__player_projected_points already has). Deliberately NOT a dbt model - the
+          real FPL auto-substitution rule is a formation-aware combinatorial
+          calculation (scripts/optimizer/substitution.py) that isn't practical in plain
+          SQL, the same reason rpt__optimizer_squad_pick above is script-written too.

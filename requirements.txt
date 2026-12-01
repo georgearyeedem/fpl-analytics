@@ -1,0 +1,7 @@
+# Dependencies for scripts/ingestion/ingest.py and scripts/kafka/register_connectors.py.
+# Already present in .venv/ alongside dbt-core/dbt-postgres — this file documents
+# them explicitly in case the ingestion script is ever run from its own environment.
+requests
+psycopg2-binary
+python-dotenv
+pulp<4   # 4.0.0 is a Rust rewrite that drops the classic LpVariable(name, cat=...) API the optimizer uses

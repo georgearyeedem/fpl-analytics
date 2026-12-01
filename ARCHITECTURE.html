@@ -1,0 +1,1390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FPL Analytics - Architecture</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #eef1f5; --fg: #161d29; --muted: #46536a; --border: #d3dae4;
+    --panel: #ffffff; --panel2: #f7f9fc;
+    --code-bg: #f7f9fc; --accent: #1f8f9e; --accent-soft: #e5f4f5; --table-head: #f7f9fc;
+    --diagram-bg: #ffffff;
+    --shadow: 0 1px 2px rgba(20,30,50,.06), 0 8px 24px rgba(20,30,50,.08);
+    /* Lane accent colors - one per pipeline stage, reused for node borders, band labels,
+       and pattern tags so a color always means the same lane everywhere in this doc. */
+    --c-ingest: #1a8f95; --c-dbt: #6b7280; --c-store: #a9762f; --c-etl: #c1682f;
+    --c-airflow: #5a5bd0; --c-bi: #1f8f5c; --c-cdc: #4257c4;
+    --db-fg: #a9762f; --db-bg: #fbf2e2; --db-border: #e3c78a;
+    --elt-fg: #14807e; --elt-bg: #e3f6f5; --elt-border: #8fd4d1;
+    --etl-fg: #b0551a; --etl-bg: #fdece0; --etl-border: #eab488;
+    --cdc-fg: #3346a3; --cdc-bg: #e8eafb; --cdc-border: #a8b2ea;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d1017; --fg: #e7edf6; --muted: #a7b3c6; --border: #28313f;
+    --panel: #161c26; --panel2: #1b2330;
+    --code-bg: #1b2330; --accent: #39b6c6; --accent-soft: #16333a; --table-head: #1b2330;
+    --diagram-bg: #161c26;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.4);
+    --c-ingest: #36c0c6; --c-dbt: #9aa4b2; --c-store: #d7ab5c; --c-etl: #e39158;
+    --c-airflow: #8486f0; --c-bi: #4fd68e; --c-cdc: #6f83f2;
+    --db-fg: #d7ab5c; --db-bg: #332711; --db-border: #6b551f;
+    --elt-fg: #4fd6d0; --elt-bg: #0f2e2c; --elt-border: #1f6b66;
+    --etl-fg: #f0a25e; --etl-bg: #3a2412; --etl-border: #7a4a1f;
+    --cdc-fg: #a8b4f5; --cdc-bg: #232a52; --cdc-border: #4a56a0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d1017; --fg: #e7edf6; --muted: #a7b3c6; --border: #28313f;
+      --panel: #161c26; --panel2: #1b2330;
+      --code-bg: #1b2330; --accent: #39b6c6; --accent-soft: #16333a; --table-head: #1b2330;
+      --diagram-bg: #161c26;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px rgba(0,0,0,.4);
+      --c-ingest: #36c0c6; --c-dbt: #9aa4b2; --c-store: #d7ab5c; --c-etl: #e39158;
+      --c-airflow: #8486f0; --c-bi: #4fd68e; --c-cdc: #6f83f2;
+      --db-fg: #d7ab5c; --db-bg: #332711; --db-border: #6b551f;
+      --elt-fg: #4fd6d0; --elt-bg: #0f2e2c; --elt-border: #1f6b66;
+      --etl-fg: #f0a25e; --etl-bg: #3a2412; --etl-border: #7a4a1f;
+      --cdc-fg: #a8b4f5; --cdc-bg: #232a52; --cdc-border: #4a56a0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--fg); margin: 0;
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .layout { display: flex; max-width: 1850px; margin: 0 auto; align-items: flex-start; }
+  nav.toc {
+    position: sticky; top: 0; align-self: flex-start; width: 168px; flex-shrink: 0;
+    padding: 2.5rem 0.75rem 2rem 1.25rem; font-size: 0.82rem;
+    max-height: 100vh; overflow-y: auto; transition: width 0.15s ease, padding 0.15s ease, opacity 0.15s ease;
+  }
+  nav.toc a {
+    display: block; color: var(--muted); text-decoration: none; padding: 0.26rem 0;
+    border-left: 2px solid transparent; padding-left: 0.6rem; white-space: nowrap; overflow: hidden;
+  }
+  nav.toc a:hover, nav.toc a.active { color: var(--accent); border-left-color: var(--accent); }
+  nav.toc.collapsed { width: 0; padding-left: 0; padding-right: 0; opacity: 0; pointer-events: none; overflow: hidden; }
+  #tocToggle {
+    position: sticky; top: 2.5rem; align-self: flex-start; flex-shrink: 0;
+    background: var(--code-bg); border: 1px solid var(--border); color: var(--fg);
+    border-radius: 6px; width: 1.8rem; height: 1.8rem; cursor: pointer; font-size: 0.85rem;
+    margin: 2.5rem 0.4rem 0 0;
+  }
+  #tocToggle:hover { border-color: var(--accent); }
+  .page { max-width: 1800px; margin: 0 auto; padding: 2.5rem 1.5rem 5rem; flex: 1; min-width: 0; }
+  .titlebar { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
+  h1 { font-size: 1.8rem; margin-bottom: 0.3rem; color: var(--accent); }
+  h2 { font-size: 1.3rem; margin-top: 2.5rem; border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; scroll-margin-top: 1rem; }
+  h3 { font-size: 1.05rem; margin-top: 1.6rem; scroll-margin-top: 1rem; }
+  .scope {
+    background: var(--code-bg); border-left: 3px solid var(--accent);
+    padding: 0.9rem 1.1rem; border-radius: 4px; color: var(--muted); font-size: 0.92rem;
+  }
+  .scope strong { color: var(--fg); }
+  #themeBtn {
+    background: var(--code-bg); border: 1px solid var(--border); color: var(--fg);
+    border-radius: 6px; padding: 0.4rem 0.7rem; font-size: 0.85rem; cursor: pointer; flex-shrink: 0;
+  }
+  #themeBtn:hover { border-color: var(--accent); }
+  code { background: var(--code-bg); padding: 0.1rem 0.35rem; border-radius: 3px; font-size: 0.88em; }
+  pre {
+    background: var(--diagram-bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 1rem; overflow-x: auto; font-size: 0.82rem; line-height: 1.5;
+  }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.92rem; }
+  th, td { border: 1px solid var(--border); padding: 0.5rem 0.7rem; text-align: left; vertical-align: top; transition: background 0.4s; }
+  th { background: var(--table-head); }
+  tr.flash td { background: var(--accent-soft); }
+  ul, ol { padding-left: 1.4rem; }
+  li { margin-bottom: 0.4rem; }
+  a { color: var(--accent); }
+  figure { margin: 1.2rem 0; }
+  figcaption { font-size: 0.85rem; color: var(--muted); margin-top: 0.5rem; }
+  /* Flow player: fill the text column instead of the viewport, so it never runs under the contents list */
+  .page .fp { width: 100%; left: auto; transform: none; }
+  .page .fp .fp-player { grid-template-columns: minmax(0, 1fr); }
+  .fp-box { cursor: pointer; }
+  .fp-box:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .fp-note { font-size: 0.85rem; color: var(--muted); }
+
+  /* Click-to-inspect drawer - keeps node cards short; full detail lives here */
+  .backdrop {
+    position: fixed; inset: 0; background: rgba(10,14,20,0.42); opacity: 0; visibility: hidden;
+    transition: opacity 0.2s; z-index: 40;
+  }
+  .backdrop.open { opacity: 1; visibility: visible; }
+  .drawer {
+    position: fixed; top: 0; right: 0; height: 100%; width: min(420px, 92vw); background: var(--bg);
+    border-left: 1px solid var(--border); box-shadow: -8px 0 30px rgba(0,0,0,0.18); z-index: 50;
+    transform: translateX(100%); transition: transform 0.24s cubic-bezier(.4,0,.2,1);
+    display: flex; flex-direction: column;
+  }
+  .drawer.open { transform: none; }
+  .drawer .d-head { padding: 1.2rem 1.3rem 0.8rem; border-bottom: 1px solid var(--border); position: relative; }
+  .drawer .d-eyebrow {
+    font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.68rem; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--accent); margin: 0 0 0.4rem; font-weight: 700;
+  }
+  .drawer h2 { margin: 0; font-size: 1.15rem; padding: 0; border: none; }
+  .drawer .d-close {
+    position: absolute; top: 0.9rem; right: 0.9rem; width: 30px; height: 30px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--code-bg); color: var(--muted); font-size: 1.1rem;
+    cursor: pointer; line-height: 1;
+  }
+  .drawer .d-close:hover { color: var(--fg); border-color: var(--accent); }
+  .drawer .d-body { padding: 1rem 1.3rem 2rem; overflow-y: auto; font-size: 0.88rem; color: var(--muted); }
+  .drawer .d-body p { margin: 0 0 0.8rem; line-height: 1.55; }
+  .chips-row { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0 0 0.9rem; }
+  .meta-chip {
+    font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.72rem;
+    padding: 0.18rem 0.55rem; border-radius: 6px; background: var(--code-bg);
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .meta-chip b { color: var(--fg); }
+  .drawer .d-callout {
+    border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 0.6rem 0.8rem;
+    border-radius: 0 6px 6px 0; font-size: 0.85rem; color: var(--fg); margin: 0 0 0.8rem;
+  }
+  @media (max-width: 900px) { nav.toc, #tocToggle { display: none; } }
+
+  /* Collapsible reference tables */
+  h3.grp {
+    font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.72rem; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--muted); margin: 1.6rem 0 0.5rem; padding-bottom: 0.3rem;
+    border-bottom: 1px solid var(--border);
+  }
+  details.card {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    margin-bottom: 0.7rem; overflow: hidden;
+  }
+  details.card > summary {
+    cursor: pointer; padding: 0.8rem 1rem; font-weight: 650; font-size: 0.95rem; list-style: none;
+    display: flex; align-items: center; gap: 0.6rem;
+  }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary .tw { margin-left: auto; color: var(--muted); font-family: ui-monospace, monospace; font-size: 0.76rem; font-weight: 400; }
+  details.card > summary .caret { transition: transform 0.2s; color: var(--muted); display: inline-block; width: 0; height: 0; border-top: 5px solid transparent; border-bottom: 5px solid transparent; border-left: 7px solid currentColor; }
+  details.card[open] > summary .caret { transform: rotate(90deg); }
+  details.card > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  details.card > summary h2 {
+    display: inline; border: none; margin: 0; padding: 0; font-size: 1rem; font-weight: 650;
+    scroll-margin-top: 1rem;
+  }
+  details.card .d-section-body { padding: 0 1.1rem 1rem; }
+  details.card .d-section-body > *:first-child { margin-top: 0; }
+  details.card table { margin: 0; border-top: 1px solid var(--border); }
+  details.card .tbl-note {
+    padding: 0.6rem 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.8rem;
+  }
+
+  /* "DB" pill - every database node/row gets this, so a database is never just implied by name */
+  .db-tag {
+    display: inline-block; font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 0.68rem; font-weight: 700; letter-spacing: 0.03em; padding: 0.05rem 0.4rem;
+    border-radius: 4px; color: var(--db-fg); background: var(--db-bg); border: 1px solid var(--db-border);
+    vertical-align: middle; margin-left: 0.35rem;
+  }
+  /* ELT / ETL pattern tags */
+  .pat {
+    display: inline-block; font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 0.68rem; font-weight: 700; letter-spacing: 0.05em; padding: 0.08rem 0.45rem;
+    border-radius: 4px; vertical-align: middle; margin-left: 0.4rem;
+  }
+  .pat.elt { color: var(--elt-fg); background: var(--elt-bg); border: 1px solid var(--elt-border); }
+  .pat.etl { color: var(--etl-fg); background: var(--etl-bg); border: 1px solid var(--etl-border); }
+  .pat.cdc { color: var(--cdc-fg); background: var(--cdc-bg); border: 1px solid var(--cdc-border); }
+
+  /* Pattern-key: plain-language ELT vs ETL explainer */
+  .pattern-key {
+    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.9rem; margin: 1rem 0 1.6rem;
+  }
+  .pk-item {
+    display: flex; gap: 0.7rem; align-items: flex-start; padding: 0.8rem 1rem;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--code-bg);
+    font-size: 0.86rem; color: var(--muted); line-height: 1.5;
+  }
+  .pk-item .pat { flex-shrink: 0; margin-left: 0; margin-top: 0.1rem; }
+  .pk-item strong { color: var(--fg); }
+  @media (max-width: 640px) { .pattern-key { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="layout">
+
+<nav class="toc" id="tocNav">
+  <a href="#mental-model">0. Mental model</a>
+  <a href="#components">1. Components</a>
+  <a href="#containers">1.1 Containers by profile</a>
+  <a href="#polling-vs-cdc">2. Polling vs. CDC</a>
+  <a href="#medallion">3. dbt medallion</a>
+  <a href="#cdc-profile">4. The cdc profile</a>
+  <a href="#tooling">4.7 Reading the pipeline</a>
+  <a href="#cdc-48">4.8 Resilience</a>
+  <a href="#comparison">5. vs. a live pipeline</a>
+</nav>
+<button id="tocToggle" onclick="toggleToc()" title="Toggle contents" aria-label="Toggle contents">=</button>
+
+<div class="page">
+
+<div class="titlebar">
+  <div>
+    <h1>FPL Analytics - Architecture</h1>
+  </div>
+  <button id="themeBtn" onclick="toggleTheme()">Toggle theme</button>
+</div>
+<div class="scope">
+  <strong>Audience:</strong> anyone curious how the pieces fit together.<br>
+  <strong>Scope:</strong> what each component is, why it's here, and how data moves through the
+  system - from the FPL API to a dbt-modeled star schema, plus an optional CDC/streaming
+  exercise. Click a box in the diagram for its detail. For day-to-day commands, see <code>README.md</code>.
+</div>
+
+<details class="card">
+<summary><span class="caret"></span><h2 id="mental-model">0. The one-paragraph mental model</h2></summary>
+<div class="d-section-body">
+<p>A Python script polls the public FPL REST API and lands the raw JSON responses directly into
+a Postgres <strong><code>bronze</code></strong> schema, one append-only timestamped snapshot per
+run - landing straight into <code>bronze</code> rather than a separate "raw" schema is
+deliberate: CDC pipelines commonly land data directly into <code>bronze</code>, with no separate
+raw staging schema in between - this project follows that convention rather than inventing an
+extra stage. dbt then shapes that landed data through the
+rest of a <strong>medallion architecture</strong>: further <code>bronze</code>-layer models
+(typed, deduplicated "latest snapshot" views, living in the <em>same</em> <code>bronze</code>
+schema as the landing tables but prefixed <code>brnz__</code> so the names don't collide) ->
+<code>silver</code> (cleaned, conformed) -> <code>gold</code>, split into two schemas:
+<code>gold_star</code> (<code>dim__*</code>/<code>fct__*</code> models) and
+<code>gold_marts</code> (purpose-built <code>rpt__*</code> reports on top of the star schema) -
+which is what you'd actually query for analysis. Everything above runs with a single
+<code>docker compose up -d</code>.</p>
+<p>Separately, an <strong>optional <code>cdc</code> profile</strong> adds a small Kafka +
+Debezium pipeline that streams row-level changes out of the source Postgres into a second,
+independent Postgres - a hobby-scale rehearsal of a real CDC pipeline (Postgres/Oracle -> Kafka
+-> data warehouse), kept off by default so it doesn't weigh down everyday dbt work.</p>
+</div>
+</details>
+
+<details class="card" open>
+<summary><span class="caret"></span>Architecture diagram</summary>
+<div class="d-section-body">
+<figure class="fp">
+<svg viewBox="0 0 1240 730" role="img" aria-label="FPL Analytics architecture: sources, ingestion scripts, the fpl-postgres schemas, the scripts and tools that read them, the Airflow DAG that schedules them, and the optional CDC profile">
+<rect class="region" x="185" y="20" width="1035" height="92" rx="10"/><text class="lbl" x="197" y="38">AIRFLOW (airflow profile): fpl_pipeline DAG, daily 05:30 UTC</text>
+<rect class="region" x="428" y="140" width="402" height="410" rx="10"/><text class="lbl" x="440" y="158">FPL-POSTGRES [DB]</text>
+<rect class="region" x="20" y="590" width="1200" height="130" rx="10"/><text class="lbl" x="32" y="608">CDC (cdc profile, optional): fpl-kafka-connect runs both connectors</text>
+<path class="fp-seg" id="s-fpl-ing" data-from="b-fpl" data-to="b-ing" d="M185 198 H200 V187 H215"/>
+<path class="fp-seg" id="s-fpl-team" data-from="b-fpl" data-to="b-team" d="M185 218 H200 V259 H215"/>
+<path class="fp-seg" id="s-ing-bronze" data-from="b-ing" data-to="b-bronze" d="M405 190 H450"/>
+<path class="fp-seg" id="s-team-bronze" data-from="b-team" data-to="b-bronze" d="M405 245 H437 V222 H450"/>
+<path class="fp-seg" id="s-t1-afdb" data-from="b-t1" data-to="b-afdb" d="M195 76 H170"/>
+<path class="fp-seg" id="s-t1-ing" data-from="b-t1" data-to="b-ing" d="M270 100 V160"/>
+<path class="fp-seg" id="s-t2-team" data-from="b-t2" data-to="b-team" d="M420 100 V259 H405"/>
+<path class="fp-seg" id="s-t3-silver" data-from="b-t3" data-to="b-silver" d="M550 100 V118 H730 V175"/>
+<path class="fp-seg" id="s-t4-eff" data-from="b-t4" data-to="b-eff" d="M800 100 V118 H1000 V160"/>
+<path class="fp-seg" id="s-t5-marts" data-from="b-t5" data-to="b-marts" d="M961 100 V132 H854 V462 H810"/>
+<path class="fp-seg" id="s-t6-opt" data-from="b-t6" data-to="b-opt" d="M1110 100 V125 H1210 V272 H1190"/>
+<path class="fp-seg" id="s-t1-t2" data-from="b-t1" data-to="b-t2" d="M345 76 H365"/>
+<path class="fp-seg" id="s-t2-t3" data-from="b-t2" data-to="b-t3" d="M485 76 H505"/>
+<path class="fp-seg" id="s-t3-t4" data-from="b-t3" data-to="b-t4" d="M595 76 H615"/>
+<path class="fp-seg" id="s-t4-t5" data-from="b-t4" data-to="b-t5" d="M871 76 H891"/>
+<path class="fp-seg" id="s-t5-t6" data-from="b-t5" data-to="b-t6" d="M1031 76 H1051"/>
+<path class="fp-seg" id="s-bronze-silver" data-from="b-bronze" data-to="b-silver" d="M615 205 H650"/>
+<path class="fp-seg" id="s-silver-star" data-from="b-silver" data-to="b-star" d="M730 235 V285"/>
+<path class="fp-seg" id="s-star-marts" data-from="b-star" data-to="b-marts" d="M730 345 V410"/>
+<path class="fp-seg" id="s-drafts-marts" data-from="b-drafts" data-to="b-marts" d="M615 440 H650"/>
+<path class="fp-seg" id="s-marts-eff" data-from="b-marts" data-to="b-eff" d="M810 418 H822 V180 H870"/>
+<path class="fp-seg" id="s-eff-marts" data-from="b-eff" data-to="b-marts" d="M870 200 H830 V426 H810"/>
+<path class="fp-seg" id="s-marts-opt" data-from="b-marts" data-to="b-opt" d="M810 434 H838 V264 H870"/>
+<path class="fp-seg" id="s-opt-marts" data-from="b-opt" data-to="b-marts" d="M870 282 H846 V442 H810"/>
+<path class="fp-seg" id="s-marts-builder" data-from="b-marts" data-to="b-builder" d="M810 434 H870"/>
+<path class="fp-seg" id="s-builder-marts" data-from="b-builder" data-to="b-marts" d="M870 454 H810"/>
+<path class="fp-seg" id="s-builder-drafts" data-from="b-builder" data-to="b-drafts" d="M870 470 H848 V492 H532 V470"/>
+<path class="fp-seg" id="s-marts-charts" data-from="b-marts" data-to="b-charts" d="M730 470 V535 H870"/>
+<path class="fp-seg" id="s-bronze-deb" data-from="b-bronze" data-to="b-deb" d="M450 228 H440 V568 H125 V630"/>
+<path class="fp-seg" id="s-deb-kafka" data-from="b-deb" data-to="b-kafka" d="M210 658 H245"/>
+<path class="fp-seg" id="s-kafka-jdbc" data-from="b-kafka" data-to="b-jdbc" d="M375 658 H410"/>
+<path class="fp-seg" id="s-jdbc-sink" data-from="b-jdbc" data-to="b-sink" d="M560 658 H595"/>
+<path class="fp-seg" id="s-kafka-kafbat" data-from="b-kafka" data-to="b-kafbat" d="M310 686 V706 H855 V686"/>
+<path class="fp-seg" id="s-health-jdbc" data-from="b-health" data-to="b-jdbc" d="M1070 630 V614 H485 V630"/>
+<g class="fp-box" id="b-afdb" data-info="afdb" tabindex="0" role="button" aria-label="fpl-airflow-postgres: details"><rect x="20" y="52" width="150" height="48" rx="8"/><text x="30" y="73">fpl-airflow-postgres</text><text class="s" x="30" y="89">Airflow metadata [DB]</text></g>
+<g class="fp-box" id="b-t1" data-info="afingest" tabindex="0" role="button" aria-label="ingest_public_data: details"><rect x="195" y="52" width="150" height="48" rx="8"/><text x="205" y="73">ingest_public_data</text><text class="s" x="205" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-t2" data-info="afingest" tabindex="0" role="button" aria-label="ingest_my_team: details"><rect x="365" y="52" width="120" height="48" rx="8"/><text x="375" y="73">ingest_my_team</text><text class="s" x="375" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-t3" data-info="afdbt" tabindex="0" role="button" aria-label="dbt_build: details"><rect x="505" y="52" width="90" height="48" rx="8"/><text x="515" y="73">dbt_build</text><text class="s" x="515" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-t4" data-info="afsub" tabindex="0" role="button" aria-label="compute_my_squad_effective_points: details"><rect x="615" y="52" width="256" height="48" rx="8"/><text x="625" y="73">compute_my_squad_effective_points</text><text class="s" x="625" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-t5" data-info="afsnap" tabindex="0" role="button" aria-label="snapshot_my_squad: details"><rect x="891" y="52" width="140" height="48" rx="8"/><text x="901" y="73">snapshot_my_squad</text><text class="s" x="901" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-t6" data-info="afopt" tabindex="0" role="button" aria-label="optimize_squad: details"><rect x="1051" y="52" width="118" height="48" rx="8"/><text x="1061" y="73">optimize_squad</text><text class="s" x="1061" y="89">Airflow task</text></g>
+<g class="fp-box" id="b-fpl" data-info="api" tabindex="0" role="button" aria-label="FPL public API: details"><rect x="20" y="175" width="165" height="60" rx="8"/><text x="30" y="202">FPL public API</text><text class="s" x="30" y="218">external, polled</text></g>
+<g class="fp-box" id="b-ing" data-info="ingest" tabindex="0" role="button" aria-label="ingest.py: details"><rect x="215" y="160" width="190" height="54" rx="8"/><text x="225" y="184">ingest.py</text><text class="s" x="225" y="200">players, fixtures</text></g>
+<g class="fp-box" id="b-team" data-info="ingestteam" tabindex="0" role="button" aria-label="ingest_team.py: details"><rect x="215" y="232" width="190" height="54" rx="8"/><text x="225" y="256">ingest_team.py</text><text class="s" x="225" y="272">my teams, by team ID</text></g>
+<g class="fp-box" id="b-bronze" data-info="pgsource" tabindex="0" role="button" aria-label="bronze: details"><rect x="450" y="175" width="165" height="60" rx="8"/><text x="460" y="202">bronze</text><text class="s" x="460" y="218">landed JSON + brnz__ views</text></g>
+<g class="fp-box" id="b-silver" data-info="silver" tabindex="0" role="button" aria-label="silver: details"><rect x="650" y="175" width="160" height="60" rx="8"/><text x="660" y="202">silver</text><text class="s" x="660" y="218">slvr__, conformed</text></g>
+<g class="fp-box" id="b-star" data-info="goldstar" tabindex="0" role="button" aria-label="gold_star: details"><rect x="650" y="285" width="160" height="60" rx="8"/><text x="660" y="312">gold_star</text><text class="s" x="660" y="328">dim__ / fct__</text></g>
+<g class="fp-box" id="b-marts" data-info="goldmarts" tabindex="0" role="button" aria-label="gold_marts: details"><rect x="650" y="410" width="160" height="60" rx="8"/><text x="660" y="437">gold_marts</text><text class="s" x="660" y="453">rpt__ reports, snapshots</text></g>
+<g class="fp-box" id="b-drafts" data-info="drafts" tabindex="0" role="button" aria-label="public.draft_squads: details"><rect x="450" y="410" width="165" height="60" rx="8"/><text x="460" y="437">public.draft_squads</text><text class="s" x="460" y="453">draft_squad_players too</text></g>
+<g class="fp-box" id="b-eff" data-info="squadsub" tabindex="0" role="button" aria-label="compute_my_squad_effective_points.py: details"><rect x="870" y="160" width="320" height="54" rx="8"/><text x="880" y="184">compute_my_squad_effective_points.py</text><text class="s" x="880" y="200">applies the auto-substitution rule</text></g>
+<g class="fp-box" id="b-opt" data-info="squadopt" tabindex="0" role="button" aria-label="optimize_squad.py: details"><rect x="870" y="245" width="320" height="54" rx="8"/><text x="880" y="269">optimize_squad.py</text><text class="s" x="880" y="285">MILP: squad, XI, captain</text></g>
+<g class="fp-box" id="b-builder" data-info="squadbuilder" tabindex="0" role="button" aria-label="fpl-squad-builder: details"><rect x="870" y="420" width="320" height="60" rx="8"/><text x="880" y="447">fpl-squad-builder</text><text class="s" x="880" y="463">localhost:8090, edit draft squads</text></g>
+<g class="fp-box" id="b-charts" data-info="metabase" tabindex="0" role="button" aria-label="dbt Charts: details"><rect x="870" y="510" width="320" height="50" rx="8"/><text x="880" y="532">dbt Charts</text><text class="s" x="880" y="548">dct serve, localhost:8765</text></g>
+<g class="fp-box" id="b-deb" data-info="debezium" tabindex="0" role="button" aria-label="Debezium connector: details"><rect x="40" y="630" width="170" height="56" rx="8"/><text x="50" y="655">Debezium connector</text><text class="s" x="50" y="671">reads the WAL</text></g>
+<g class="fp-box" id="b-kafka" data-info="kafka" tabindex="0" role="button" aria-label="fpl-kafka: details"><rect x="245" y="630" width="130" height="56" rx="8"/><text x="255" y="655">fpl-kafka</text><text class="s" x="255" y="671">fpl.bronze.* topics</text></g>
+<g class="fp-box" id="b-jdbc" data-info="jdbc" tabindex="0" role="button" aria-label="JDBC sink connector: details"><rect x="410" y="630" width="150" height="56" rx="8"/><text x="420" y="655">JDBC sink connector</text><text class="s" x="420" y="671">in fpl-kafka-connect</text></g>
+<g class="fp-box" id="b-sink" data-info="pgsink" tabindex="0" role="button" aria-label="fpl-postgres-sink: details"><rect x="595" y="630" width="160" height="56" rx="8"/><text x="605" y="655">fpl-postgres-sink</text><text class="s" x="605" y="671">mirror of bronze [DB]</text></g>
+<g class="fp-box" id="b-kafbat" data-info="kafbat" tabindex="0" role="button" aria-label="fpl-kafbat-ui: details"><rect x="790" y="630" width="130" height="56" rx="8"/><text x="800" y="655">fpl-kafbat-ui</text><text class="s" x="800" y="671">localhost:8080</text></g>
+<g class="fp-box" id="b-health" data-info="health" tabindex="0" role="button" aria-label="connector_healthcheck.py: details"><rect x="955" y="630" width="235" height="56" rx="8"/><text x="965" y="655">connector_healthcheck.py</text><text class="s" x="965" y="671">restarts failed connectors</text></g>
+</svg>
+<script type="application/json" class="fp-data">
+{
+ "legend": {
+  "req": "request or trigger",
+  "data": "data written",
+  "warn": "retry or side path",
+  "bad": "failure"
+ },
+ "scenarios": [
+  {
+   "label": "Daily run",
+   "bad": false,
+   "summary": "Airflow runs six tasks in order, each starting only after the one before it succeeds.",
+   "takeaway": "Order matters: the snapshot runs after the effective-points script because it reads a view over the table that script rewrites.",
+   "steps": [
+    {
+     "segs": [
+      "s-t1-ing"
+     ],
+     "k": "req",
+     "t": "ingest_public_data starts ingest.py."
+    },
+    {
+     "segs": [
+      "s-fpl-ing",
+      "s-ing-bronze"
+     ],
+     "k": "data",
+     "t": "ingest.py polls the FPL public API and appends raw JSON snapshots to bronze."
+    },
+    {
+     "segs": [
+      "s-t1-t2"
+     ],
+     "k": "req",
+     "t": "ingest_my_team starts once ingest_public_data succeeds."
+    },
+    {
+     "segs": [
+      "s-t2-team"
+     ],
+     "k": "req",
+     "t": "ingest_my_team starts ingest_team.py."
+    },
+    {
+     "segs": [
+      "s-fpl-team",
+      "s-team-bronze"
+     ],
+     "k": "data",
+     "t": "ingest_team.py lands each tracked team: entry, history, transfers and picks."
+    },
+    {
+     "segs": [
+      "s-t2-t3",
+      "s-t3-silver"
+     ],
+     "k": "req",
+     "t": "dbt_build starts dbt with the daily tag, leaving out my_squad_projected_snapshot."
+    },
+    {
+     "segs": [
+      "s-bronze-silver",
+      "s-silver-star",
+      "s-star-marts"
+     ],
+     "k": "data",
+     "t": "dbt builds silver, then gold_star, then the gold_marts reports, inside fpl-postgres.",
+     "slow": false
+    },
+    {
+     "segs": [
+      "s-t3-t4",
+      "s-t4-eff"
+     ],
+     "k": "req",
+     "t": "compute_my_squad_effective_points starts its script."
+    },
+    {
+     "segs": [
+      "s-marts-eff"
+     ],
+     "k": "req",
+     "t": "The script reads projections and the active draft squad from gold_marts."
+    },
+    {
+     "segs": [
+      "s-eff-marts"
+     ],
+     "k": "data",
+     "t": "It writes rpt__my_squad_effective_points back to gold_marts."
+    },
+    {
+     "segs": [
+      "s-t4-t5",
+      "s-t5-marts"
+     ],
+     "k": "data",
+     "t": "snapshot_my_squad records my_squad_projected_snapshot in gold_marts."
+    },
+    {
+     "segs": [
+      "s-t5-t6",
+      "s-t6-opt"
+     ],
+     "k": "req",
+     "t": "optimize_squad starts optimize_squad.py."
+    },
+    {
+     "segs": [
+      "s-marts-opt"
+     ],
+     "k": "req",
+     "t": "The optimizer reads rpt__player_projected_points."
+    },
+    {
+     "segs": [
+      "s-opt-marts"
+     ],
+     "k": "data",
+     "t": "It writes rpt__optimizer_squad_pick back, keyed by gameweek."
+    }
+   ]
+  },
+  {
+   "label": "Edit a draft squad",
+   "bad": false,
+   "summary": "The squad builder is the only writer of draft squads.",
+   "takeaway": "A saved squad changes the reports at once, without waiting for the daily run.",
+   "steps": [
+    {
+     "segs": [
+      "s-marts-builder"
+     ],
+     "k": "req",
+     "t": "The squad builder reads the current squad, prices and projections from gold_marts."
+    },
+    {
+     "segs": [
+      "s-builder-drafts"
+     ],
+     "k": "data",
+     "t": "Saving writes public.draft_squads and public.draft_squad_players."
+    },
+    {
+     "segs": [
+      "s-builder-marts"
+     ],
+     "k": "data",
+     "t": "It also rewrites rpt__my_squad_effective_points for the active squad."
+    },
+    {
+     "segs": [
+      "s-drafts-marts"
+     ],
+     "k": "data",
+     "t": "int_active_squad in gold_marts reads whichever draft squad is active."
+    }
+   ]
+  },
+  {
+   "label": "View dashboards",
+   "bad": false,
+   "summary": "dbt Charts boards are YAML and SQL files in dbt/charts. They run only while someone is looking.",
+   "takeaway": "There is no export step and no dashboard container.",
+   "steps": [
+    {
+     "segs": [
+      "s-star-marts"
+     ],
+     "k": "data",
+     "t": "The gold_marts reports are views over gold_star, so they show the last build."
+    },
+    {
+     "segs": [
+      "s-marts-charts"
+     ],
+     "k": "req",
+     "t": "dct serve runs each board query against the reports through ref()."
+    }
+   ]
+  },
+  {
+   "label": "CDC stream",
+   "bad": false,
+   "summary": "With the cdc profile on, changes to the landed bronze tables stream to a second Postgres.",
+   "takeaway": "fpl-postgres-sink is a downstream mirror, never the source of truth.",
+   "steps": [
+    {
+     "segs": [
+      "s-bronze-deb"
+     ],
+     "k": "data",
+     "t": "Debezium reads changes to bootstrap_static, fixtures and element_summary from the write-ahead log."
+    },
+    {
+     "segs": [
+      "s-deb-kafka"
+     ],
+     "k": "data",
+     "t": "Each row change becomes an event on a fpl.bronze.* topic."
+    },
+    {
+     "segs": [
+      "s-kafka-jdbc",
+      "s-jdbc-sink"
+     ],
+     "k": "data",
+     "t": "The JDBC sink connector flattens the event and writes it to fpl-postgres-sink."
+    },
+    {
+     "segs": [
+      "s-kafka-kafbat"
+     ],
+     "k": "req",
+     "t": "fpl-kafbat-ui shows topics, messages and connector status."
+    }
+   ]
+  },
+  {
+   "label": "Task fails or the machine sleeps",
+   "bad": true,
+   "summary": "Each Airflow task retries four times, waiting 20, 40, 80 and 120 minutes.",
+   "takeaway": "Re-running is safe: ingestion appends a new snapshot and dbt rebuilds from the latest one. Later tasks wait for the failed one.",
+   "steps": [
+    {
+     "segs": [
+      "s-t1-ing"
+     ],
+     "k": "bad",
+     "t": "The run is interrupted or the script fails, so the task fails.",
+     "slow": true
+    },
+    {
+     "segs": [
+      "s-t1-afdb"
+     ],
+     "k": "warn",
+     "t": "Airflow records the state in its metadata database and schedules the retry."
+    },
+    {
+     "segs": [
+      "s-t1-ing"
+     ],
+     "k": "warn",
+     "t": "After the wait, Airflow starts ingest.py again."
+    },
+    {
+     "segs": [
+      "s-fpl-ing",
+      "s-ing-bronze"
+     ],
+     "k": "data",
+     "t": "The retry succeeds and lands a fresh snapshot."
+    },
+    {
+     "segs": [
+      "s-t1-t2"
+     ],
+     "k": "req",
+     "t": "The next task starts, and the rest of the DAG follows."
+    }
+   ]
+  },
+  {
+   "label": "CDC sink is down",
+   "bad": true,
+   "summary": "The sink database is unreachable while changes keep arriving.",
+   "takeaway": "Events wait in fpl-kafka while its retention lasts, but a failed connector task does not restart by itself.",
+   "steps": [
+    {
+     "segs": [
+      "s-deb-kafka"
+     ],
+     "k": "data",
+     "t": "Debezium keeps publishing, and fpl-kafka keeps the events."
+    },
+    {
+     "segs": [
+      "s-jdbc-sink"
+     ],
+     "k": "bad",
+     "t": "Writes to fpl-postgres-sink fail until the JDBC sink connector task stops as FAILED.",
+     "slow": true
+    },
+    {
+     "segs": [
+      "s-health-jdbc"
+     ],
+     "k": "warn",
+     "t": "Running connector_healthcheck.py finds the FAILED task and restarts it."
+    },
+    {
+     "segs": [
+      "s-kafka-jdbc",
+      "s-jdbc-sink"
+     ],
+     "k": "data",
+     "t": "The connector resumes and the buffered events are written."
+    }
+   ]
+  }
+ ]
+}
+</script>
+</figure>
+<p class="fp-note">Pick a scenario to see its route. Click a box for its detail. [DB] marks a real database. <code>fpl-metabase</code> (bi profile) is retired and not drawn.</p>
+<div class="pattern-key">
+  <div class="pk-item"><span class="pat elt">ELT</span><div><strong>Ingestion -> medallion.</strong> Raw JSON is <em>loaded</em> into <code>bronze</code> first; dbt <em>transforms</em> it afterward, in place, inside the same Postgres database. Transform happens after load - that's ELT.</div></div>
+  <div class="pk-item"><span class="pat etl">ETL</span><div><strong>Squad optimizer &amp; substitution engine.</strong> <em>Extract</em> player projections from <code>gold_marts</code>, <em>transform</em> them outside the database (Python - a MILP solver / the auto-substitution engine), <em>load</em> the result back as a new table. Transform happens before load - that's ETL.</div></div>
+  <div class="pk-item"><span class="pat cdc">CDC</span><div><strong>Optional Kafka/Debezium lane.</strong> Not a load pattern at all - <em>change data capture</em> streams row-level changes out of Postgres as they happen, continuously, rather than moving a whole dataset in one batch. Off by default (<code>cdc</code> profile).</div></div>
+</div>
+</div>
+</details>
+
+<details class="card">
+<summary><span class="caret"></span><h2 id="components">1. Components and their role</h2></summary>
+<div class="d-section-body">
+<p class="scope-hint" style="color:var(--muted); font-size:0.86rem; margin:0.4rem 0 0.8rem;">Hover/click a node in the diagram above to trace it here. Each card below expands for the full table.</p>
+
+<h3 class="grp">Ingestion, medallion &amp; reporting</h3>
+<details class="card">
+  <summary><span class="caret"></span>Ingestion &amp; storage<span class="tw">section 1 - 4 components</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td>FPL public API</td><td>Unauthenticated REST API</td><td>Source of truth for players, teams, fixtures, gameweeks. Polled, not pushed - see section 2.</td></tr>
+    <tr><td><code>scripts/ingestion/ingest.py</code></td><td>Python (<code>requests</code>, <code>psycopg2</code>)</td><td>Fetches <code>bootstrap-static</code>, <code>fixtures</code>, <code>element-summary/{id}</code>; lands each as a raw JSONB snapshot.</td></tr>
+    <tr><td>Postgres - source (<code>fpl-postgres</code>)<span class="db-tag">DB</span></td><td>Relational database, Docker</td><td>Holds <code>bronze</code> (landing + dbt's <code>brnz__*</code> views) -> <code>silver</code> -> <code>gold_star</code>/<code>gold_marts</code> schemas. The system of record for this project.</td></tr>
+    <tr><td>dbt</td><td>SQL transformation tool</td><td>Builds <code>brnz__*</code> dedup views on top of the landed <code>bronze</code> tables, then <code>silver</code> and <code>gold_star</code>/<code>gold_marts</code> on top of those.</td></tr>
+  </table></div>
+</details>
+<details class="card">
+  <summary><span class="caret"></span>Reporting<span class="tw">section 1 - 2 components</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td>dbt Charts (<code>dct</code>)</td><td>Dashboard CLI, own virtualenv - not a container</td><td>Boards in <code>dbt/charts/</code> (YAML + SQL, <code>ref()</code> to the models) on <code>gold_star</code>/<code>gold_marts</code>. <code>dct serve</code> (<code>localhost:8765</code>) only while you're looking; <code>dct render</code> to static files. Replaced Metabase 2026-09-16.</td></tr>
+    <tr><td>Metabase (<code>fpl-metabase</code>)</td><td>BI tool, Docker (<code>bi</code> profile) - <strong>retired, not started</strong></td><td>Kept (service, profile and <code>metabase-data</code> volume) but unused since 2026-09-16. Own settings in an embedded H2 database<span class="db-tag">DB</span> inside the container. <code>localhost:3001</code>.</td></tr>
+  </table></div>
+</details>
+
+<h3 class="grp">Squad / prediction (ETL)</h3>
+<details class="card">
+  <summary><span class="caret"></span>Squad optimizer &amp; substitution engine<span class="tw">section 8 - 2 scripts</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td><code>scripts/optimizer/compute_my_squad_effective_points.py</code></td><td>Python</td><td>Extracts projections from <code>gold_marts</code>, runs the real FPL auto-substitution rule, writes the result back as a new table. Reads whichever draft squad is active.</td></tr>
+    <tr><td><code>scripts/optimizer/optimize_squad.py</code></td><td>Python, MILP (PuLP)</td><td>Picks the best 15-man squad/XI/captain under real constraints, writes its pick back to <code>gold_marts</code> keyed by gameweek.</td></tr>
+  </table></div>
+</details>
+<details class="card">
+  <summary><span class="caret"></span>Squad builder<span class="tw">section 11 - 1 component</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td>Squad builder (<code>fpl-squad-builder</code>)</td><td>FastAPI + plain HTML/JS (Sortable.js), Docker (always on)</td><td>Drag-and-drop UI for editing draft squads (Phase 11) - writes <code>public.draft_squads</code>/<code>draft_squad_players</code>, replacing <code>seeds/my_squad.csv</code>. Exactly one squad is active at a time; dbt's <code>int_active_squad</code> reads whichever one that is. <code>localhost:8090</code>.</td></tr>
+  </table></div>
+</details>
+
+<h3 class="grp">Orchestration</h3>
+<details class="card">
+  <summary><span class="caret"></span>Airflow &amp; its metadata DB<span class="tw">section 7 - 2 components</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td>Airflow (<code>fpl-airflow</code>)</td><td>Workflow orchestrator, Docker (<code>airflow</code> profile) - not a database itself</td><td>Runs the <code>fpl_pipeline</code> DAG on a schedule (daily 05:30): ingest -> dbt build -> compute my squad's effective points -> snapshot my squad's projection -> squad optimizer. <code>localhost:8081</code>.</td></tr>
+    <tr><td>Postgres - Airflow metadata (<code>fpl-airflow-postgres</code>)<span class="db-tag">DB</span></td><td>Relational database, Docker (<code>airflow</code> profile)</td><td>Airflow's own internal state (DAG runs, task history, connections) - completely separate from <code>fpl-postgres</code>. Holds none of this project's actual FPL data.</td></tr>
+  </table></div>
+  <div class="tbl-note">Docker Compose profiles (<code>default</code>, <code>airflow</code>, <code>bi</code>, <code>cdc</code>) keep day-to-day work light - <code>docker compose up -d</code> starts only the source Postgres; each profile opts into one optional stack. See section 1.1 below for the full container list.</div>
+</details>
+
+<h3 class="grp">CDC (optional profile)</h3>
+<details class="card">
+  <summary><span class="caret"></span>Kafka, Connect &amp; the sink database<span class="tw">section 4 - 6 components</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Component</th><th>What it is</th><th>Role here</th></tr>
+    <tr><td>Kafka (<code>fpl-kafka</code>)</td><td>Distributed log / broker, KRaft mode (no Zookeeper)</td><td>The streaming backbone the CDC exercise runs on.</td></tr>
+    <tr><td>Kafka Connect (<code>fpl-kafka-connect</code>)</td><td>Connector runtime</td><td>Hosts both the Debezium source connector and the JDBC sink connector as plugins.</td></tr>
+    <tr><td>Debezium Postgres connector</td><td>CDC <strong>source</strong> connector</td><td>Reads the source Postgres's write-ahead log via logical replication and emits one event per row change.</td></tr>
+    <tr><td>Confluent JDBC sink connector</td><td>Kafka Connect <strong>sink</strong> connector</td><td>Consumes those change events and writes them into the sink Postgres.</td></tr>
+    <tr><td>Postgres - sink (<code>fpl-postgres-sink</code>)<span class="db-tag">DB</span></td><td>Second, independent relational database, Docker</td><td>Stands in for "some other system downstream" - a warehouse, another service, anything that isn't the source DB.</td></tr>
+    <tr><td>Kafbat UI (<code>fpl-kafbat-ui</code>)</td><td>Web UI, community fork of kafka-ui</td><td>Browse topics/messages/consumer-group lag and connector status without the CLI. <code>localhost:8080</code>.</td></tr>
+  </table></div>
+  <div class="tbl-note"><code>kcat</code> (CLI, run via Docker, not installed locally) is the scriptable alternative to Kafbat UI for ad hoc message reads - see section 4.7.</div>
+</details>
+
+<h3 id="containers" class="grp">1.1 Containers by profile</h3>
+<details class="card">
+  <summary><span class="caret"></span>All 9 containers, by profile &amp; port<span class="tw">3 are databases</span></summary>
+  <div class="tbl-scroll"><table>
+    <tr><th>Container</th><th>DB?</th><th>Profile</th><th>Port</th><th>Role</th></tr>
+    <tr><td><code>fpl-postgres</code></td><td><span class="db-tag">DB</span></td><td>default (always on)</td><td>5432</td><td>Source of truth - <code>bronze</code>/<code>silver</code>/<code>gold_star</code>/<code>gold_marts</code>.</td></tr>
+    <tr><td><code>fpl-airflow-postgres</code></td><td><span class="db-tag">DB</span></td><td><code>airflow</code></td><td>5434</td><td>Airflow's own metadata DB, separate from <code>fpl-postgres</code>.</td></tr>
+    <tr><td><code>fpl-airflow</code></td><td>-</td><td><code>airflow</code></td><td>8081</td><td>Webserver + scheduler + triggerer (standalone mode), runs <code>fpl_pipeline</code>.</td></tr>
+    <tr><td><code>fpl-metabase</code></td><td>-</td><td><code>bi</code></td><td>3001</td><td><strong>Retired 2026-09-16, not started</strong> - dashboards moved to dbt Charts (no container). Kept with its embedded H2 database<span class="db-tag">DB</span> volume.</td></tr>
+    <tr><td><code>fpl-squad-builder</code></td><td>-</td><td>default (always on)</td><td>8090</td><td>Drag-and-drop draft-squad UI (Phase 11). Writes <code>public.draft_squads</code>/<code>draft_squad_players</code>.</td></tr>
+    <tr><td><code>fpl-postgres-sink</code></td><td><span class="db-tag">DB</span></td><td><code>cdc</code></td><td>5433</td><td>CDC sink database.</td></tr>
+    <tr><td><code>fpl-kafka</code></td><td>-</td><td><code>cdc</code></td><td>29092</td><td>Broker, KRaft mode.</td></tr>
+    <tr><td><code>fpl-kafka-connect</code></td><td>-</td><td><code>cdc</code></td><td>8083</td><td>Debezium source connector + JDBC sink connector.</td></tr>
+    <tr><td><code>fpl-kafbat-ui</code></td><td>-</td><td><code>cdc</code></td><td>8080</td><td>Web console for Kafka topics/messages/connector status.</td></tr>
+  </table></div>
+  <div class="tbl-note">Profiles are independent and combinable - e.g. <code>docker compose --profile airflow --profile bi up -d</code> runs both without touching <code>cdc</code>.</div>
+  <div class="tbl-note">On a machine with 8GB of RAM, leaving optional-profile containers running "just in case" after a one-off task caused real instability - not just slowness, but Docker Desktop engine crashes and mid-<code>dbt build</code> DNS failures once free RAM dropped under ~1GB. <code>scripts/stop_optional_containers.ps1</code> stops every <code>cdc</code>/<code>airflow</code>/<code>bi</code> container in one command, leaving only <code>fpl-postgres</code> + <code>fpl-squad-builder</code> (the always-on default set) - meant to be run right after finishing with whichever optional stack was started, not just before a reboot.</div>
+</details>
+</div>
+</details>
+
+<details class="card" open>
+<summary><span class="caret"></span><h2 id="polling-vs-cdc">2. Why polling, not streaming, for the FPL API</h2></summary>
+<div class="d-section-body">
+<p>Debezium and Kafka Connect solve <strong>change data capture</strong> - watching a
+database's transaction log for row-level changes. They cannot watch a REST API; there is no log
+to read. So the API-polling boundary is fixed at <code>scripts/ingestion/ingest.py</code>, and CDC only
+ever starts <em>after</em> that data already lives in Postgres. This is also why the streaming
+exercise below points at Postgres, not at the FPL API directly - that's the architecturally
+correct place for it, and it's the same shape a real CDC pipeline takes: CDC watches
+<em>your own</em> database, not somebody else's API.</p>
+</div>
+</details>
+
+<details class="card" open>
+<summary><span class="caret"></span><h2 id="medallion">3. dbt &amp; the medallion architecture</h2></summary>
+<div class="d-section-body">
+<p><code>bronze</code> is a schema with two kinds of tables in it, not one:</p>
+<ul>
+  <li><strong>Landing tables</strong> (<code>bronze.bootstrap_static</code>, <code>bronze.fixtures</code>, <code>bronze.element_summary</code>) - written directly by <code>ingest.py</code>, outside dbt entirely. Whole API responses as JSONB, one row per fetch, append-only. This is the raw material.</li>
+  <li><strong>dbt bronze models</strong> (<code>models/bronze/</code>, views, prefixed <code>brnz__</code> - e.g. <code>brnz__players.sql</code>) - read the landing tables and flatten/type them into one row per entity, deduplicated to the latest snapshot. The <code>brnz__</code> prefix exists specifically so these views can live in the same <code>bronze</code> schema as the landing tables without a name collision.</li>
+</ul>
+<p>Above that:</p>
+<ul>
+  <li><strong>silver</strong> (<code>models/silver/</code>, views, schema <code>silver</code>, prefixed <code>slvr__</code> - e.g. <code>slvr__players.sql</code>) - cleaned, conformed versions of the bronze entities. Still one concept per model, no cross-entity joins yet.</li>
+  <li><strong>gold</strong> (<code>models/gold/</code>) - split into two dbt folders that land in two separate Postgres schemas (2026-08-19), matching a common dbt convention:
+    <ul>
+      <li><code>gold/star/</code> (tables, schema <code>gold_star</code>) - every <code>dim__*</code>/<code>fct__*</code> model, full stop, even one only a single mart actually reads (e.g. <code>dim__my_team</code>, <code>fct__my_team_gameweek_picks</code> - moved here from <code>gold/marts/my_team_mart/</code> on 2026-08-19). One row per entity/event, no report-specific shaping.</li>
+      <li><code>gold/marts/&lt;mart_name&gt;/</code> (views, schema <code>gold_marts</code>, <code>rpt__</code> prefix) - <strong>only</strong> <code>rpt__*</code> analysis outputs built on top of <code>gold_star</code>, one subdirectory per mart; no dims/facts live here. This is what you'd actually query or build a dashboard against.</li>
+    </ul>
+  </li>
+</ul>
+<p>A custom <code>generate_schema_name</code> macro (<code>macros/generate_schema_name.sql</code>)
+makes these land as clean <code>bronze</code>/<code>silver</code>/<code>gold_star</code>/<code>gold_marts</code> schemas in
+Postgres instead of dbt's default <code>&lt;target_schema&gt;_bronze</code> naming.</p>
+<p><strong>Why not call the landing tables something other than <code>bronze</code>, to avoid
+the two-things-one-schema situation entirely?</strong> Because that's the common convention:
+CDC lands directly into <code>bronze</code>, and a further <code>brnz__</code>-prefixed dbt
+layer sits in the same schema doing exactly this kind of
+latest-snapshot dedup. Introducing a separate "raw" schema would be inventing a stage that
+doesn't exist in that convention.</p>
+</div>
+</details>
+
+<details class="card">
+<summary><span class="caret"></span><h2 id="cdc-profile">4. The <code>cdc</code> profile - Postgres -> Kafka -> Postgres</h2></summary>
+<div class="d-section-body">
+<p>See the CDC lane in the unified diagram above (section 0) - Debezium reads the source's
+write-ahead log; the JDBC sink connector writes the resulting change events into a second,
+independent Postgres. Two separate databases: one source of truth (<code>fpl-postgres</code>)
+and one downstream mirror (<code>fpl-postgres-sink</code>).</p>
+
+<h3 id="cdc-41">4.1 Why it's a separate profile, not the default</h3>
+<p>Kafka + Kafka Connect + a second Postgres is real infrastructure - several extra containers and
+a noticeably heavier <code>docker compose up</code>. None of it is needed to run dbt day to day, so it's
+gated behind <code>docker compose --profile cdc up -d --build</code>. Plain
+<code>docker compose up -d</code> never touches it.</p>
+
+<h3 id="cdc-42">4.2 Enabling logical replication</h3>
+<p>Debezium's Postgres connector needs <code>wal_level=logical</code> on the source database -
+Postgres defaults to <code>replica</code>, which doesn't expose enough information for CDC. This
+is set via the <code>command:</code> override on the <code>postgres</code> service in
+<code>docker-compose.yml</code>; harmless to leave in place even when the <code>cdc</code>
+profile is never started.</p>
+
+<h3 id="cdc-43">4.3 The source connector (<code>kafka/connectors/postgres-source.json.tmpl</code>)</h3>
+<p>Watches <code>bronze.bootstrap_static</code>, <code>bronze.fixtures</code>,
+<code>bronze.element_summary</code> via the <code>pgoutput</code> logical decoding plugin
+(Postgres's built-in one - no extra extension to install, unlike Oracle's LogMiner-based
+approach). Two things worth calling out because they're not the "quick tutorial" defaults:</p>
+<ul>
+  <li><strong><code>column.include.list</code></strong> - an explicit allow-list of exactly
+  which columns get streamed, rather than "whatever the table has today." This is the same
+  technique used at scale for narrowing what leaves a source system - there, it's how sensitive
+  columns get excluded before they ever reach a topic; here, on a 3-column raw table, it's mostly
+  a discipline habit, but a real one: if you later add a column to <code>bronze.*</code> that
+  shouldn't stream, it's excluded by default instead of leaking in silently.</li>
+  <li><strong>Message size</strong> - <code>bronze.bootstrap_static</code> lands as one ~1.7MB JSON
+  blob per snapshot, well over Kafka's 1MB default message cap. <code>KAFKA_MESSAGE_MAX_BYTES</code>
+  (broker) and <code>CONNECT_PRODUCER_MAX_REQUEST_SIZE</code> /
+  <code>CONNECT_CONSUMER_MAX_PARTITION_FETCH_BYTES</code> (Connect worker) are all raised to 10MB
+  in <code>docker-compose.yml</code> to accommodate it.</li>
+</ul>
+
+<h3 id="cdc-44">4.4 The masking pattern (documented, not wired in)</h3>
+<p>A CDC pipeline handling real customer data typically hashes or masks identifying columns
+before they leave the source system, since raw PII shouldn't sit in a Kafka topic that other
+services can subscribe to - e.g. a Single Message Transform (SMT) that replaces a
+login/email/ID column with a one-way hash, so the sensitive value never reaches a downstream
+topic in plaintext. That's usually a custom SMT jar built in-house.</p>
+<p>FPL data has no sensitive columns, so nothing here is masked - but the open-source
+equivalent, if a column ever needed it, is Kafka Connect's built-in <code>MaskField</code> SMT
+(ships with Kafka Connect core, no extra plugin):</p>
+<pre><code>"transforms": "mask,unwrap,route",
+"transforms.mask.type": "org.apache.kafka.connect.transforms.MaskField$Value",
+"transforms.mask.fields": "some_sensitive_column",
+"transforms.mask.replacement": "REDACTED"</code></pre>
+<p>Inserted before <code>unwrap</code> in the transform chain (see section 4.5), so it operates on the
+raw before/after row shape rather than the flattened one.</p>
+
+<h3 id="cdc-45">4.5 The sink connector (<code>kafka/connectors/postgres-sink.json.tmpl</code>)</h3>
+<p>Two details that aren't obvious from a plain "Kafka Connect JDBC sink" tutorial:</p>
+<ul>
+  <li><strong><code>ExtractNewRecordState</code> (the <code>unwrap</code> transform) is
+  mandatory.</strong> Debezium doesn't emit a flat row - it emits an envelope (<code>before</code>,
+  <code>after</code>, <code>op</code>, <code>source</code>, <code>ts_ms</code>). Without unwrapping
+  it first, the JDBC sink would try to create columns literally named
+  <code>before</code>/<code>after</code>/etc. instead of the actual table columns.</li>
+  <li><strong><code>RegexRouter</code> (the <code>route</code> transform) strips the topic
+  prefix</strong> so <code>fpl.bronze.fixtures</code> becomes the sink table
+  <code>sink_fixtures</code> instead of a table literally named with dots in it.</li>
+</ul>
+
+<h3 id="cdc-46">4.6 Running it</h3>
+<pre><code>docker compose --profile cdc up -d --build     # builds the Connect image, starts everything
+python scripts\kafka\register_connectors.py     # registers both connectors via the Connect REST API</code></pre>
+<p>Check connector health:</p>
+<pre><code>curl http://localhost:8083/connectors/fpl-postgres-source/status
+curl http://localhost:8083/connectors/fpl-postgres-sink/status</code></pre>
+<p>Then run <code>scripts/ingestion/ingest.py</code> as normal - new rows in <code>bronze.*</code> show up
+in <code>fpl-postgres-sink</code> (port <code>5433</code>) within seconds, with no
+re-registration needed.</p>
+
+<h3 id="tooling">4.7 Reading the pipeline - Kafbat UI, kcat, and lag checks</h3>
+<p>Three ways to look inside the pipeline, roughly in order of how often you'd reach for them:</p>
+<ul>
+  <li><strong>Kafbat UI</strong> (<code>fpl-kafbat-ui</code>, part of the <code>cdc</code>
+  profile) - a web console at <a href="http://localhost:8080">localhost:8080</a> for browsing
+  topics, reading individual messages, checking consumer-group lag, and viewing connector
+  status, all without touching a terminal. The maintained community fork of the
+  now-source-available <code>kafka-ui</code> project. Start here.</li>
+  <li><strong>kcat</strong> (formerly <code>kafkacat</code>) - the CLI tool for ad hoc message
+  reads when you want something scriptable or don't want to open a browser. Not installed
+  locally; run it via Docker against the broker's host-mapped port (<code>29092</code>):
+  <pre><code>\# list topics and partitions
+docker run --rm -it edenhill/kcat:1.7.1 -b host.docker.internal:29092 -L
+
+\# read the last 5 messages on a topic
+docker run --rm -it edenhill/kcat:1.7.1 -b host.docker.internal:29092 \
+  -t fpl.bronze.fixtures -C -o -5 -e</code></pre>
+  </li>
+  <li><strong><code>scripts/kafka/kafka_lag_check.ps1</code></strong> - a small script that reports
+  topic head offset vs. the sink connector's committed offset (lag) per topic, so you can
+  confirm the sink has caught up without opening the UI. Adapted from a common pattern for
+  checking Debezium/Kafka Connect sink lag - that approach uses <code>kcat -L</code> with
+  baseline-delta tracking across many partitions on a real cluster; this is the hobby-scale
+  equivalent, shelling out to the <code>kafka-*</code> CLI tools already bundled in the
+  <code>fpl-kafka</code> container instead of requiring a local kcat install.
+  <pre><code>.\scripts\kafka\kafka_lag_check.ps1</code></pre>
+  </li>
+</ul>
+
+<h3 id="cdc-48">4.8 Resilience - sink outages and WAL retention (tested live, 2026-08-18)</h3>
+<p>Two failure modes worth understanding, since this pipeline is meant to survive a hobby machine
+being unplugged, asleep, or half-restarted rather than a pristine always-on cluster.</p>
+<p><strong>Sink (<code>fpl-postgres-sink</code>) goes down.</strong> Tested live: stopped the
+sink container, ran a real <code>ingest.py</code> against the source, then watched what happened.
+The <strong>source side is unaffected</strong> - Debezium keeps reading the source's WAL via its
+replication slot and publishing to Kafka regardless of whether the sink is reachable; Kafka just
+buffers the messages. The <strong>sink connector's task</strong>, however, exhausts the JDBC sink
+connector's built-in retry (<code>max.retries</code>/<code>retry.backoff.ms</code>, both left at
+defaults) and goes <code>FAILED</code> with a connection exception. Critically,
+<strong>Kafka Connect does not self-heal this</strong> - bringing the sink container back up
+alone does not revive the task; it sits <code>FAILED</code> until something explicitly calls the
+<code>/restart</code> REST endpoint. That something is
+<code>scripts/kafka/connector_healthcheck.py</code>: it checks every registered connector's
+status and restarts (<code>includeTasks=true&amp;onlyFailed=true</code>) anything
+<code>FAILED</code>, and is a no-op both when Kafka Connect isn't reachable at all (the
+<code>cdc</code> profile being off - the common case) and when everything's already healthy, so
+it's safe to run unconditionally on a schedule rather than only reactively. Verified end-to-end:
+after running the script, the sink task returned to <code>RUNNING</code> and fully caught up -
+row counts matched exactly between source and sink on every table affected during the outage,
+confirming zero data loss (Kafka's own buffering did the actual work; the script just tells the
+stalled consumer to try again). It can be scheduled (for example every 10 minutes) - no <code>WakeToRun</code>, unlike the daily ingestion/backup
+jobs, since it's not worth waking a sleeping laptop for an optional profile's housekeeping.</p>
+<p><strong>Source (<code>fpl-postgres</code>) goes down instead.</strong> Postgres retains WAL
+for an inactive replication slot rather than recycling it, so no data is lost while Debezium is
+disconnected - it resumes exactly where it left off once the source comes back. The risk here is
+unbounded WAL growth if the outage is long enough, so <code>max_slot_wal_keep_size=1GB</code> was
+added to the <code>postgres</code> service's command args (<code>docker-compose.yml</code>,
+alongside the existing <code>wal_level=logical</code> etc.). Past that cap, Postgres drops the
+slot's oldest retained WAL and the slot becomes invalid - the source connector would need to be
+re-registered (a full re-snapshot) to recover. An acceptable tradeoff at this hobby scale:
+bounded disk usage beats an unbounded one, and a re-snapshot is cheap here (the landing tables
+aren't large).</p>
+</div>
+</details>
+
+<details class="card">
+<summary><span class="caret"></span><h2 id="comparison">5. How this differs from a live, at-scale CDC pipeline</h2></summary>
+<div class="d-section-body">
+<p>Worth knowing what's simplified here, in case the comparison to a larger system comes up:</p>
+<ul>
+  <li><strong>Source database</strong>: Postgres logical replication (<code>pgoutput</code>)
+  here vs. Oracle LogMiner elsewhere - different plugin, same Debezium concept (read the
+  transaction log, don't query the table).</li>
+  <li><strong>Serialization</strong>: plain JSON with embedded schema here, vs. Avro + a schema
+  registry once many independent producers and consumers share the same topics - Avro is more
+  compact and enforces schema compatibility across all of them, but needs a registry service to
+  run. Skipped here to keep the container count down.</li>
+  <li><strong>Config management</strong>: two static JSON files registered by a one-off script
+  here, vs. Jinja2-templated connector configs deployed via Ansible once the same connector shape
+  repeats across dozens of tables - not worth it for three tables.</li>
+  <li><strong>Masking</strong>: documented but unused here (section 4.4) vs. a custom hashing SMT
+  applied to real PII in systems that handle it.</li>
+  <li><strong>Scale</strong>: one broker, one partition per topic, no replication - fine for a
+  laptop, not for durability guarantees under real failure conditions.</li>
+</ul>
+<p>None of these gaps matter for learning the core mechanism - source connector reads a WAL,
+sink connector writes a table, Kafka is the durable pipe in between. That mechanism is identical
+at both scales.</p>
+</div>
+</details>
+
+</div>
+</div>
+
+<div class="backdrop" id="backdrop"></div>
+<div class="drawer" id="drawer" aria-hidden="true">
+  <div class="d-head">
+    <p class="d-eyebrow" id="dEyebrow"></p>
+    <h2 id="dTitle"></h2>
+    <button class="d-close" id="dClose" aria-label="Close detail panel">x</button>
+  </div>
+  <div class="d-body" id="dBody"></div>
+</div>
+
+<script>
+function toggleTheme() {
+  const root = document.documentElement;
+  const current = root.getAttribute('data-theme');
+  const next = current === 'dark' ? 'light' : 'dark';
+  root.setAttribute('data-theme', next);
+  try { localStorage.setItem('fpl-arch-theme', next); } catch (e) {}
+}
+function toggleToc() {
+  const nav = document.getElementById('tocNav');
+  const collapsed = nav.classList.toggle('collapsed');
+  try { localStorage.setItem('fpl-arch-toc-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+}
+(function () {
+  try {
+    if (localStorage.getItem('fpl-arch-toc-collapsed') === '1') {
+      document.getElementById('tocNav').classList.add('collapsed');
+    }
+  } catch (e) {}
+})();
+(function () {
+  try {
+    const saved = localStorage.getItem('fpl-arch-theme');
+    if (saved) document.documentElement.setAttribute('data-theme', saved);
+  } catch (e) {}
+})();
+
+// Each <details class="card"> section remembers whether it was open/closed across a
+// refresh - previously every section just reverted to whatever its `open` attribute said
+// in the markup, discarding anything you'd toggled. Keyed by the nearest heading id where
+// one exists (stable even if sections get reordered later), falling back to a slugified
+// summary text for the sections that are just a plain label with no <h2>/<h3> of their own.
+(function () {
+  function slugify(text) {
+    return (text || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
+  document.querySelectorAll('details.card').forEach((det, i) => {
+    const summary = det.querySelector('summary');
+    const heading = summary && summary.querySelector('[id]');
+    const key = 'fpl-arch-details-' + (heading ? heading.id : slugify(summary && summary.textContent) || i);
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved === '1') det.open = true;
+      else if (saved === '0') det.open = false;
+    } catch (e) {}
+    det.addEventListener('toggle', () => {
+      try { localStorage.setItem(key, det.open ? '1' : '0'); } catch (e) {}
+    });
+  });
+})();
+
+/* --- Click a node: open the detail drawer (keeps node cards short - full detail lives here) --- */
+const NODE_INFO = {
+  afdb: { eyebrow: 'Orchestration', title: 'Airflow metadata database', chips: [['Container', 'fpl-airflow-postgres'], ['Port', '5434'], ['Type', 'database']],
+    body: '<p>DAG runs, task history and retries. Separate from <code>fpl-postgres</code>; holds no FPL data.</p>' },
+  afsnap: { eyebrow: 'Orchestration', title: 'snapshot_my_squad', chips: [['Tool', 'Airflow'], ['Runs after', 'compute_my_squad_effective_points']],
+    body: '<p>Runs <code>dbt build --select my_squad_projected_snapshot</code>. It reads <code>rpt__my_squad_projected</code>, a view over the table the previous task rewrites, so it cannot run inside <code>dbt_build</code>.</p>' },
+  ingestteam: { eyebrow: 'Ingestion', title: 'ingest_team.py', chips: [['Language', 'Python'], ['Teams', 'FPL_TEAM_ID, AI_TEAM_ID']],
+    body: '<p>Lands <code>entry</code>, <code>entry_history</code>, <code>entry_transfers</code> and <code>entry_picks</code> in <code>bronze</code> for each tracked team. Picks appear only after a gameweek is played.</p>' },
+  drafts: { eyebrow: 'Storage', title: 'public.draft_squads', chips: [['Written by', 'fpl-squad-builder'], ['Read by', 'int_active_squad']],
+    body: '<p><code>public.draft_squads</code> and <code>public.draft_squad_players</code>, in <code>fpl-postgres</code>. Exactly one draft squad is active at a time.</p>' },
+  health: { eyebrow: 'CDC (optional)', title: 'connector_healthcheck.py', chips: [['Folder', 'scripts/kafka']],
+    body: '<p>Checks every registered Kafka Connect connector and restarts any FAILED connector or task. Does nothing when all are healthy. Run it by hand, or schedule it.</p>' },
+  api: { eyebrow: 'Lane 1 - Ingestion', title: 'FPL public API', chips: [['Auth', 'none'], ['Access', 'polled']],
+    body: '<p>Unauthenticated REST API - the source of truth for players, teams, fixtures, and gameweeks. Nothing pushes to this project; <code>ingest.py</code> polls it on demand.</p><p>Debezium/CDC cannot watch a REST API (no transaction log to read) - this is why the CDC lane starts at Postgres, not here.</p>' },
+  ingest: { eyebrow: 'Lane 1 - Ingestion', title: 'ingest.py', chips: [['Language', 'Python'], ['Libs', 'requests, psycopg2']],
+    body: '<p>Fetches <code>bootstrap-static</code>, <code>fixtures</code>, and <code>element-summary/{id}</code> per player, and lands each as a raw JSONB snapshot straight into <code>bronze</code> - outside dbt entirely.</p><p>Append-only: every run adds a new timestamped snapshot rather than overwriting.</p>' },
+  pgsource: { eyebrow: 'Lane 1 - Storage', title: 'Postgres - source', chips: [['Container', 'fpl-postgres'], ['Port', '5432'], ['Type', 'database']],
+    body: '<p>The system of record for this project. Holds <code>bronze</code> (landing tables + dbt\'s <code>brnz__*</code> views) -> <code>silver</code> -> <code>gold_star</code>/<code>gold_marts</code>, all in one database, different schemas.</p><div class="d-callout">Same physical database feeds the CDC lane below - Debezium reads its write-ahead log directly, no separate export step.</div>' },
+  brnz: { eyebrow: 'Lane 1 - dbt bronze', title: 'brnz__*', chips: [['Materialized', 'view'], ['Schema', 'bronze']],
+    body: '<p>Typed, deduplicated "latest snapshot" views over the raw landing tables - one row per entity. Lives in the <em>same</em> <code>bronze</code> schema as the landing tables, prefixed <code>brnz__</code> specifically to avoid a name collision.</p>' },
+  silver: { eyebrow: 'Lane 1 - dbt silver', title: 'silver', chips: [['Materialized', 'view'], ['Prefix', 'slvr__']],
+    body: '<p>Cleaned, conformed versions of the bronze entities - still one concept per model, no cross-entity joins yet.</p>' },
+  goldstar: { eyebrow: 'Lane 1 - dbt gold', title: 'gold_star', chips: [['Materialized', 'table'], ['Prefix', 'dim__ / fct__']],
+    body: '<p>Every dimension/fact model, full stop - even one only a single mart reads. One row per entity/event, no report-specific shaping.</p><div class="d-callout">Split from a single <code>gold</code> schema into <code>gold_star</code>/<code>gold_marts</code> on 2026-08-19, so the split is visible in the database itself, not just the dbt folder layout.</div>' },
+  goldmarts: { eyebrow: 'Lane 1 - dbt gold', title: 'gold_marts', chips: [['Materialized', 'view'], ['Prefix', 'rpt__']],
+    body: '<p>Purpose-built <code>rpt__*</code> report views on top of <code>gold_star</code> - no dims/facts live here. This is what you\'d actually query or point a dashboard at.</p>' },
+  metabase: { eyebrow: 'Lane 1 - Reporting', title: 'dbt Charts', chips: [['CLI', 'dct'], ['Port', '8765 (dct serve)'], ['Boards', 'dbt/charts/']],
+    body: '<p>Dashboards as YAML + SQL files in <code>dbt/charts/</code>, versioned next to the dbt models they query via <code>ref()</code>. <code>dct serve</code> runs only while you\'re looking; <code>dct render</code> writes static HTML/PDF/PNG. No container, no always-on process.</p><div class="d-callout">Replaced Metabase on 2026-09-16. Metabase\'s service, <code>bi</code> profile and data volume are kept but no longer started.</div>' },
+  squadsub: { eyebrow: 'Squad / prediction - ETL', title: 'compute_my_squad_effective_points', chips: [['Language', 'Python'], ['Pattern', 'ETL']],
+    body: '<p>Extracts player projections from <code>gold_marts</code>, runs the real FPL auto-substitution rule (which bench player scores if a starter blanks) outside the database, and writes the result back as a new table.</p>' },
+  squadopt: { eyebrow: 'Squad / prediction - ETL', title: 'optimize_squad', chips: [['Language', 'Python'], ['Solver', 'MILP (PuLP)']],
+    body: '<p>Picks the best 15-man squad, starting XI, and captain under real budget/formation constraints - one combined optimization, not two stages. Writes its pick back to <code>gold_marts</code> as a new table, keyed by gameweek.</p>' },
+  squadbuilder: { eyebrow: 'Squad / prediction - ETL', title: 'Squad builder', chips: [['Container', 'fpl-squad-builder'], ['Port', '8090'], ['Stack', 'FastAPI + Sortable.js']],
+    body: '<p>Drag-and-drop UI for editing draft squads (Phase 11) - writes <code>public.draft_squads</code>/<code>draft_squad_players</code>, replacing <code>seeds/my_squad.csv</code>. Exactly one squad is "active" at a time; that\'s the one <code>compute_my_squad_effective_points.py</code> reads.</p><div class="d-callout">Always on (not profiled) - same tier as <code>postgres</code> itself, since it\'s the primary way to edit the active squad.</div>' },
+  afingest: { eyebrow: 'Orchestration', title: 'ingest_public_data + ingest_my_team', chips: [['Tool', 'Airflow'], ['Schedule', 'daily 05:30']],
+    body: '<p>The two ingestion tasks in the <code>fpl_pipeline</code> DAG - runs <code>ingest.py</code> and <code>ingest_team.py</code> in sequence before anything downstream.</p>' },
+  afdbt: { eyebrow: 'Orchestration', title: 'dbt_build', chips: [['Tool', 'Airflow'], ['Selector', '--select tag:daily --exclude my_squad_projected_snapshot']],
+    body: '<p>Runs the full medallion build (bronze -> silver -> gold_star -> gold_marts) inside the <code>fpl-airflow</code> container.</p><div class="d-callout"><code>my_squad_projected_snapshot</code> is left out here and run by its own <code>snapshot_my_squad</code> task after <code>compute_my_squad_effective_points</code> - see that node.</div>' },
+  afsub: { eyebrow: 'Orchestration', title: 'compute_my_squad_effective_points', chips: [['Tool', 'Airflow'], ['Runs after', 'dbt_build']],
+    body: '<p>Same script as the squad/prediction node above - this is Airflow\'s scheduled invocation of it.</p><div class="d-callout">Followed by <code>snapshot_my_squad</code> (<code>dbt build --select my_squad_projected_snapshot</code>). The snapshot reads <code>rpt__my_squad_projected</code>, which joins this script\'s output table - a dependency dbt can\'t see, so snapshotting inside <code>dbt_build</code> captured the previous run\'s points (fixed 2026-09-16).</div>' },
+  afopt: { eyebrow: 'Orchestration', title: 'optimize_squad', chips: [['Tool', 'Airflow'], ['Runs after', 'snapshot_my_squad']],
+    body: '<p>Final task in the DAG - the squad optimizer\'s scheduled invocation.</p><div class="d-callout">Airflow is the only scheduler.</div>' },
+  debezium: { eyebrow: 'CDC lane (optional)', title: 'Debezium source connector', chips: [['Runs in', 'fpl-kafka-connect'], ['Plugin', 'pgoutput']],
+    body: '<p>Reads the source Postgres\'s write-ahead log via logical replication and emits one event per row change - watches <code>bronze.bootstrap_static</code>/<code>fixtures</code>/<code>element_summary</code> only.</p>' },
+  kafka: { eyebrow: 'CDC lane (optional)', title: 'Kafka', chips: [['Container', 'fpl-kafka'], ['Mode', 'KRaft (no Zookeeper)'], ['Port', '29092']],
+    body: '<p>The streaming backbone - one broker, one partition per topic. Buffers change events even if the sink is unreachable.</p><div class="d-callout">Tested live: when the sink went down, Kafka kept buffering with zero data loss - but the sink connector task doesn\'t self-heal and needs an explicit restart.</div>' },
+  jdbc: { eyebrow: 'CDC lane (optional)', title: 'JDBC sink connector', chips: [['Runs in', 'fpl-kafka-connect'], ['Transforms', 'unwrap, route']],
+    body: '<p>Consumes change events and writes them into the sink Postgres. <code>ExtractNewRecordState</code> flattens Debezium\'s before/after envelope first; <code>RegexRouter</code> strips the topic prefix so table names come out clean.</p>' },
+  pgsink: { eyebrow: 'CDC lane (optional)', title: 'Postgres - sink', chips: [['Container', 'fpl-postgres-sink'], ['Port', '5433'], ['Type', 'database']],
+    body: '<p>A second, independent Postgres - stands in for "some other system downstream." Not the source of truth; purely a downstream mirror of <code>bronze.*</code>.</p>' },
+  kafbat: { eyebrow: 'CDC lane (optional)', title: 'Kafbat UI', chips: [['Container', 'fpl-kafbat-ui'], ['Port', '8080']],
+    body: '<p>Web console for browsing Kafka topics, reading messages, and checking connector status without the CLI.</p>' }
+};
+
+const drawer = document.getElementById('drawer');
+const backdrop = document.getElementById('backdrop');
+const dTitle = document.getElementById('dTitle');
+const dEyebrow = document.getElementById('dEyebrow');
+const dBody = document.getElementById('dBody');
+let lastFocus = null;
+
+function openDrawer(id) {
+  const n = NODE_INFO[id];
+  if (!n) return;
+  lastFocus = document.activeElement;
+  dTitle.textContent = n.title;
+  dEyebrow.textContent = n.eyebrow;
+  const chips = (n.chips || []).map(function (c) {
+    return '<span class="meta-chip">' + c[0] + ' - <b>' + c[1] + '</b></span>';
+  }).join('');
+  dBody.innerHTML = (chips ? '<div class="chips-row">' + chips + '</div>' : '') + n.body;
+  drawer.classList.add('open');
+  backdrop.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  document.getElementById('dClose').focus();
+}
+function closeDrawer() {
+  drawer.classList.remove('open');
+  backdrop.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  if (lastFocus) lastFocus.focus();
+}
+document.getElementById('dClose').addEventListener('click', closeDrawer);
+backdrop.addEventListener('click', closeDrawer);
+document.addEventListener('keydown', function (evt) {
+  if (evt.key === 'Escape') closeDrawer();
+});
+document.querySelectorAll('.fp-box[data-info]').forEach(function (box) {
+  box.addEventListener('click', function () { openDrawer(box.getAttribute('data-info')); });
+  box.addEventListener('keydown', function (evt) {
+    if (evt.key === 'Enter' || evt.key === ' ') { evt.preventDefault(); openDrawer(box.getAttribute('data-info')); }
+  });
+});
+
+const sections = document.querySelectorAll('h2[id], h3[id]');
+const links = document.querySelectorAll('nav.toc a');
+function updateActiveLink() {
+  let current = '';
+  sections.forEach(function (s) {
+    if (s.getBoundingClientRect().top < 120) current = s.id;
+  });
+  links.forEach(function (a) {
+    a.classList.toggle('active', a.getAttribute('href') === '#' + current);
+  });
+}
+document.addEventListener('scroll', updateActiveLink);
+updateActiveLink();
+</script>
+<!-- flow-player v2 -->
+<style>
+  .fp{--fp-bg:#ffffff;--fp-fg:#1b2230;--fp-mut:#5a6478;--fp-line:#d3d9e3;--fp-faint:#c3cad6;--fp-region:#eef1f6;
+    --fp-req:#2c5fd6;--fp-req-soft:#e6edfc;--fp-data:#1f7a4d;--fp-data-soft:#e3f3ea;--fp-warn:#a15c00;--fp-warn-soft:#fbf0dc;
+    --fp-bad:#b3261e;--fp-bad-soft:#fbe7e5;
+    margin:1.5rem 0;padding:16px;border:1px solid var(--fp-line);border-radius:8px;background:var(--fp-bg);color:var(--fp-fg);
+    display:grid;gap:12px;min-width:0;font-size:15px;line-height:1.5;box-sizing:border-box;
+    width:min(1280px, calc(100vw - 32px));position:relative;left:50%;transform:translateX(-50%);container-type:inline-size}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .fp{--fp-bg:#1a2029;--fp-fg:#e4e8ef;--fp-mut:#9aa4b5;--fp-line:#2f3746;
+    --fp-faint:#3a4354;--fp-region:#161b23;--fp-req:#7ea2f5;--fp-req-soft:#1e2a44;--fp-data:#6cc79a;--fp-data-soft:#173326;
+    --fp-warn:#e0a84a;--fp-warn-soft:#3a2c14;--fp-bad:#f08a80;--fp-bad-soft:#3a1d1b}}
+  :root[data-theme="dark"] .fp{--fp-bg:#1a2029;--fp-fg:#e4e8ef;--fp-mut:#9aa4b5;--fp-line:#2f3746;--fp-faint:#3a4354;--fp-region:#161b23;
+    --fp-req:#7ea2f5;--fp-req-soft:#1e2a44;--fp-data:#6cc79a;--fp-data-soft:#173326;--fp-warn:#e0a84a;--fp-warn-soft:#3a2c14;
+    --fp-bad:#f08a80;--fp-bad-soft:#3a1d1b}
+  .fp-tabs{display:flex;flex-wrap:wrap;gap:8px}
+  .fp-tab{font:inherit;font-size:14px;font-weight:500;padding:6px 13px;border-radius:6px;border:1px solid var(--fp-line);
+    background:var(--fp-bg);color:var(--fp-fg);cursor:pointer}
+  .fp-tab[aria-selected="true"]{border-color:var(--fp-req);box-shadow:inset 0 0 0 1px var(--fp-req)}
+  .fp-tab.bad[aria-selected="true"]{border-color:var(--fp-bad);box-shadow:inset 0 0 0 1px var(--fp-bad)}
+  .fp-summary{margin:0}
+  .fp-player{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:16px;align-items:start}
+  @container (max-width:1000px){.fp-player{grid-template-columns:minmax(0,1fr)}}
+  .fp-stage{display:grid;gap:10px;min-width:0}
+  .fp-caption{min-height:3.2em;font-weight:500;padding:9px 12px;border-radius:6px;background:var(--fp-req-soft)}
+  .fp-caption.bad{background:var(--fp-bad-soft)}
+  .fp-caption .n{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--fp-mut);margin-right:6px}
+  .fp-diagram{overflow-x:auto}
+  .fp svg{display:block;min-width:680px;width:100%;height:auto}
+  .fp svg text{font-family:system-ui,"Segoe UI",sans-serif;font-size:12px;fill:var(--fp-fg)}
+  .fp svg text.s{font-size:10.5px;fill:var(--fp-mut)}
+  .fp svg text.lbl{font-size:10.5px;font-weight:600;letter-spacing:.08em;fill:var(--fp-mut)}
+  .fp svg .region{fill:var(--fp-region);stroke:var(--fp-line);stroke-dasharray:5 4}
+  .fp svg .fp-box rect{fill:var(--fp-bg);stroke:var(--fp-line);stroke-width:1.2;transition:opacity .2s}
+  .fp svg .fp-box.used rect{stroke:var(--fp-req);stroke-width:2}
+  .fp svg .fp-box.unused{opacity:.3}
+  .fp svg .fp-seg{fill:none;stroke:var(--fp-faint);stroke-width:1.4}
+  .fp svg .fp-seg.live{stroke:var(--fp-req);stroke-width:2.6}
+  .fp svg .fp-seg.live.data{stroke:var(--fp-data)}
+  .fp svg .fp-seg.live.warn{stroke:var(--fp-warn)}
+  .fp svg .fp-seg.live.bad{stroke:var(--fp-bad);stroke-dasharray:6 4}
+  .fp svg .fp-dot{fill:var(--fp-req)}
+  .fp svg .fp-dot.data{fill:var(--fp-data)}
+  .fp svg .fp-dot.warn{fill:var(--fp-warn)}
+  .fp svg .fp-dot.bad{fill:var(--fp-bad)}
+  .fp-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .fp-ctl{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--fp-line);background:var(--fp-bg);
+    color:var(--fp-fg);cursor:pointer}
+  .fp-ctl.primary{background:var(--fp-req);border-color:var(--fp-req);color:var(--fp-bg)}
+  .fp-legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--fp-mut);margin-left:auto}
+  .fp-legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;
+    vertical-align:-1px;background:var(--c)}
+  .fp-steps{margin:0;padding:0;list-style:none;display:grid;gap:5px;counter-reset:fps}
+  .fp-steps li{counter-increment:fps}
+  .fp-steps button{all:unset;box-sizing:border-box;width:100%;cursor:pointer;display:grid;grid-template-columns:24px minmax(0,1fr);
+    gap:8px;padding:7px 9px;border-radius:6px;border:1px solid transparent;font-size:13.5px;line-height:1.45;
+    overflow-wrap:anywhere;min-width:0}
+  .fp-caption,.fp-summary,.fp-takeaway{overflow-wrap:anywhere}
+  .fp-steps button::before{content:counter(fps);font-family:ui-monospace,Consolas,monospace;font-size:11px;width:21px;height:21px;
+    border-radius:50%;display:grid;place-items:center;background:var(--fp-region);color:var(--fp-mut)}
+  .fp-steps button[aria-current="step"]{border-color:var(--fp-req);background:var(--fp-req-soft)}
+  .fp-steps button[aria-current="step"]::before{background:var(--fp-req);color:var(--fp-bg)}
+  .fp-steps button.bad[aria-current="step"]{border-color:var(--fp-bad);background:var(--fp-bad-soft)}
+  .fp-takeaway{margin:0;font-size:14px;border-left:3px solid var(--fp-req);padding-left:12px}
+  .fp-tab:focus-visible,.fp-ctl:focus-visible,.fp-steps button:focus-visible{outline:2px solid var(--fp-req);outline-offset:2px}
+  @media print{.fp-controls,.fp-tabs{display:none}.fp svg .fp-dot{display:none}}
+</style>
+<script>
+(function () {
+/* Flow player. The markup contract is documented in add-flow-player.py. */
+function init(root) {
+  var cfg = JSON.parse(root.querySelector("script.fp-data").textContent);
+  var svg = root.querySelector("svg"), NS = "http://www.w3.org/2000/svg";
+  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var segs = Array.prototype.slice.call(svg.querySelectorAll(".fp-seg"));
+  var boxes = Array.prototype.slice.call(svg.querySelectorAll(".fp-box"));
+  /* render-md-page.py prefixes every id with "<page>--", so index by the bare id too */
+  var byId = {}; segs.concat(boxes).forEach(function (e) { byId[e.id] = e; byId[e.id.split("--").pop()] = e; });
+  function miss(g) { if (!byId[g]) throw new Error("flow-player: no element for id " + g); }
+  segs.forEach(function (p) { [p.getAttribute("data-from"), p.getAttribute("data-to")].forEach(miss); });
+  cfg.scenarios.forEach(function (sc) { sc.steps.forEach(function (s) { s.segs.forEach(miss); }); });
+  function ends(id) { var p = byId[id]; return [p.getAttribute("data-from"), p.getAttribute("data-to")]; }
+  var dot = document.createElementNS(NS, "circle"); dot.setAttribute("class", "fp-dot"); dot.setAttribute("r", 7);
+  dot.setAttribute("cx", -20); dot.setAttribute("cy", -20); svg.appendChild(dot);
+
+  var tabs = document.createElement("div"); tabs.className = "fp-tabs"; tabs.setAttribute("role", "tablist");
+  var summary = document.createElement("p"); summary.className = "fp-summary";
+  var player = document.createElement("div"); player.className = "fp-player";
+  var stage = document.createElement("div"); stage.className = "fp-stage";
+  var caption = document.createElement("div"); caption.className = "fp-caption"; caption.setAttribute("aria-live", "polite");
+  var diagram = document.createElement("div"); diagram.className = "fp-diagram";
+  var controls = document.createElement("div"); controls.className = "fp-controls";
+  controls.innerHTML = '<button type="button" class="fp-ctl" data-a="prev">Back</button>' +
+    '<button type="button" class="fp-ctl primary" data-a="play">Play</button>' +
+    '<button type="button" class="fp-ctl" data-a="next">Next</button><div class="fp-legend"></div>';
+  var legend = controls.querySelector(".fp-legend"), L = cfg.legend || {};
+  ["req", "data", "warn", "bad"].forEach(function (k) {
+    if (!L[k]) return; var s = document.createElement("span"); s.style.setProperty("--c", "var(--fp-" + k + ")");
+    s.textContent = L[k]; legend.appendChild(s);
+  });
+  var steps = document.createElement("ol"); steps.className = "fp-steps";
+  var take = document.createElement("p"); take.className = "fp-takeaway";
+  svg.parentNode.insertBefore(tabs, svg);
+  root.insertBefore(summary, svg);
+  root.insertBefore(player, svg);
+  player.appendChild(stage); player.appendChild(steps);
+  stage.appendChild(caption); stage.appendChild(diagram); diagram.appendChild(svg); stage.appendChild(controls);
+  root.appendChild(take);
+  var playBtn = controls.querySelector('[data-a="play"]');
+
+  var cur = 0, idx = 0, playing = false, raf = 0, timer = 0, token = 0, visible = true;
+  cfg.scenarios.forEach(function (sc, i) {
+    var b = document.createElement("button"); b.type = "button"; b.className = "fp-tab" + (sc.bad ? " bad" : "");
+    b.setAttribute("role", "tab"); b.textContent = sc.label;
+    b.addEventListener("click", function () { var was = playing; stop(); cur = i; idx = 0; render(); show(0, false); if (was) play(); });
+    tabs.appendChild(b);
+  });
+  function render() {
+    var sc = cfg.scenarios[cur], usedS = {}, usedB = {};
+    summary.textContent = sc.summary || ""; take.textContent = sc.takeaway || ""; take.hidden = !sc.takeaway;
+    sc.steps.forEach(function (s) { s.segs.forEach(function (g) { usedS[g] = 1; ends(g).forEach(function (b) { usedB[b] = 1; }); }); });
+    segs.forEach(function (p) { p.setAttribute("class", "fp-seg"); p.style.display = usedS[p.id] ? "" : "none"; });
+    boxes.forEach(function (b) { b.setAttribute("class", "fp-box" + (usedB[b.id] ? "" : " unused")); });
+    steps.innerHTML = "";
+    sc.steps.forEach(function (s, i) {
+      var li = document.createElement("li"), b = document.createElement("button");
+      b.type = "button"; b.textContent = s.t; if (s.k === "bad") b.className = "bad";
+      b.addEventListener("click", function () { stop(); show(i, true); });
+      li.appendChild(b); steps.appendChild(li);
+    });
+    Array.prototype.forEach.call(tabs.children, function (t, i) { t.setAttribute("aria-selected", i === cur ? "true" : "false"); });
+  }
+  function show(i, animate) {
+    var sc = cfg.scenarios[cur]; idx = (i + sc.steps.length) % sc.steps.length; var s = sc.steps[idx], my = ++token;
+    caption.className = "fp-caption" + (s.k === "bad" ? " bad" : "");
+    caption.innerHTML = '<span class="n">' + (idx + 1) + "/" + sc.steps.length + "</span>";
+    caption.appendChild(document.createTextNode(s.t));
+    Array.prototype.forEach.call(steps.querySelectorAll("button"), function (b, j) {
+      if (j === idx) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
+    });
+    segs.forEach(function (p) { p.setAttribute("class", "fp-seg"); });
+    boxes.forEach(function (b) { b.classList.remove("used"); });
+    s.segs.forEach(function (g) {
+      byId[g].setAttribute("class", "fp-seg live" + (s.k !== "req" ? " " + s.k : ""));
+      ends(g).forEach(function (b) { byId[b].classList.add("used"); });
+    });
+    dot.setAttribute("class", "fp-dot" + (s.k !== "req" ? " " + s.k : "")); dot.setAttribute("r", s.big ? 12 : 7);
+    cancelAnimationFrame(raf);
+    var paths = s.segs.map(function (g) { return byId[g]; });
+    var lens = paths.map(function (p) { return p.getTotalLength(); });
+    var total = lens.reduce(function (a, b) { return a + b; }, 0);
+    function place(f) {
+      var d = f * total, k = 0;
+      while (k < paths.length - 1 && d > lens[k]) { d -= lens[k]; k++; }
+      var pt = paths[k].getPointAtLength(Math.min(d, lens[k])); dot.setAttribute("cx", pt.x); dot.setAttribute("cy", pt.y);
+    }
+    if (!animate || reduce) { dot.style.opacity = 1; place(s.k === "bad" ? 0.5 : 1); return Promise.resolve(); }
+    var dur = (s.slow ? 3400 : 1100) * Math.max(1, paths.length * 0.75), t0 = performance.now();
+    return new Promise(function (res) {
+      function f(now) {
+        if (my !== token) return;
+        var x = Math.min(1, (now - t0) / dur);
+        if (s.k === "bad") { place(0.5); dot.style.opacity = (Math.floor((now - t0) / 220) % 2) ? 0.25 : 1; }
+        else { dot.style.opacity = 1; place(x); }
+        if (x < 1) raf = requestAnimationFrame(f); else { dot.style.opacity = 1; res(); }
+      }
+      raf = requestAnimationFrame(f);
+    });
+  }
+  function loop() {
+    if (!playing) return; var my = token + 1;
+    show(idx, true).then(function () {
+      if (!playing || token !== my) return;
+      timer = setTimeout(function () { if (playing && visible) { idx = (idx + 1) % cfg.scenarios[cur].steps.length; loop(); } else stop(); }, 800);
+    });
+  }
+  function play() { playing = true; playBtn.textContent = "Pause"; loop(); }
+  function stop() { playing = false; clearTimeout(timer); playBtn.textContent = "Play"; }
+  controls.addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) return; var a = b.getAttribute("data-a");
+    if (a === "play") { if (playing) stop(); else play(); }
+    else if (a === "next") { stop(); show(idx + 1, true); }
+    else if (a === "prev") { stop(); show(idx - 1, true); }
+  });
+  render(); show(0, false);
+  if (!reduce && "IntersectionObserver" in window) {
+    var started = false;
+    new IntersectionObserver(function (es) {
+      visible = es[0].isIntersecting;
+      if (visible && !started) { started = true; play(); }
+    }, { threshold: 0.4 }).observe(root);
+  }
+}
+function boot() { Array.prototype.forEach.call(document.querySelectorAll("figure.fp:not([data-fp-ready])"), function (r) {
+  r.setAttribute("data-fp-ready", "1"); try { init(r); } catch (e) { console.error("flow-player", e); } }); }
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
+})();
+</script>
+<!-- section-toggle v2 -->
+<style>
+  .st-bar{position:fixed;right:max(16px, env(safe-area-inset-right, 0px));bottom:max(16px, env(safe-area-inset-bottom, 0px));
+    z-index:1000;display:flex;gap:6px;align-items:center;padding:6px;border-radius:999px;
+    background:Canvas;color:CanvasText;border:1px solid color-mix(in srgb, CanvasText 22%, transparent);
+    box-shadow:0 4px 16px color-mix(in srgb, CanvasText 18%, transparent);font:12px/1.2 ui-monospace,Consolas,monospace;}
+  .st-bar button{font:inherit;cursor:pointer;padding:6px 10px;border-radius:999px;border:0;
+    background:color-mix(in srgb, CanvasText 8%, transparent);color:inherit;}
+  .st-bar button:hover{background:color-mix(in srgb, CanvasText 16%, transparent);}
+  .st-bar button:focus-visible{outline:2px solid Highlight;outline-offset:2px;}
+  .st-bar .st-count{padding:0 6px;opacity:.7;}
+  details.st-sec>summary{cursor:pointer;list-style:none;}
+  details.st-sec>summary::-webkit-details-marker{display:none;}
+  details.st-sec>summary>h2{display:inline;border:0;padding:0;margin:0;}
+  details.st-sec>summary::before{content:"";display:inline-block;width:0;height:0;margin-right:.5em;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:7px solid currentColor;opacity:.6;transition:transform .15s;}
+  details.st-sec[open]>summary::before{transform:rotate(90deg);}
+  @media (prefers-reduced-motion: reduce){details.st-sec>summary::before{transition:none;}}
+  @media print{.st-bar{display:none;}}
+</style>
+<script>
+(function () {
+function stInit() {
+  if (window.__sectionToggle) return; window.__sectionToggle = true;
+  function all() { return Array.prototype.slice.call(document.querySelectorAll('details')); }
+  if (!document.querySelector('details')) {
+    var heads = Array.prototype.slice.call(document.querySelectorAll('h2')).filter(function (h) {
+      return !h.closest('summary, details, nav, aside, header, .st-bar');
+    });
+    heads.forEach(function (h) {
+      var parent = h.parentNode, d = document.createElement('details'), s = document.createElement('summary');
+      d.className = 'st-sec'; d.open = true;
+      parent.insertBefore(d, h);
+      s.appendChild(h); d.appendChild(s);
+      var n = d.nextSibling;
+      while (n && !(n.nodeType === 1 && (n.tagName === 'H2' || (n.tagName === 'DETAILS' && n.classList.contains('st-sec'))))) {
+        var next = n.nextSibling; d.appendChild(n); n = next;
+      }
+    });
+  }
+  if (!all().length || document.getElementById('expand-all')) return;
+  var bar = document.createElement('div'); bar.className = 'st-bar'; bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', 'Sections');
+  bar.innerHTML = '<button type="button" data-st="1">Expand all</button><button type="button" data-st="0">Collapse all</button><span class="st-count"></span>';
+  document.body.appendChild(bar);
+  var count = bar.querySelector('.st-count');
+  function update() { var a = all(), o = a.filter(function (d) { return d.open; }).length; count.textContent = o + '/' + a.length; }
+  bar.addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b) return;
+    var state = b.getAttribute('data-st') === '1'; all().forEach(function (d) { d.open = state; }); update();
+  });
+  all().forEach(function (d) { d.addEventListener('toggle', update); });
+  function openTarget() {
+    var id = location.hash.slice(1); if (!id) return;
+    var el = document.getElementById(id); if (!el) return;
+    for (var p = el; p; p = p.parentElement) { if (p.tagName === 'DETAILS') p.open = true; }
+  }
+  window.addEventListener('hashchange', openTarget);
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('a[href^="#"]'); if (!a) return;
+    var el = document.getElementById(a.getAttribute('href').slice(1));
+    for (var p = el; p; p = p.parentElement) { if (p.tagName === 'DETAILS') p.open = true; }
+  }, true);
+  openTarget(); update();
+}
+if (document.readyState === 'complete') stInit(); else window.addEventListener('load', stInit);
+})();
+</script>
+</body>
+</html>

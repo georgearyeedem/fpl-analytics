@@ -1,0 +1,24 @@
+{
+  "name": "fpl-postgres-sink",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+    "topics.regex": "fpl\\.${BRONZE_SCHEMA}\\..*",
+    "connection.url": "jdbc:postgresql://postgres-sink:5432/${SINK_POSTGRES_DB}",
+    "connection.user": "${SINK_POSTGRES_USER}",
+    "connection.password": "${SINK_POSTGRES_PASSWORD}",
+    "insert.mode": "upsert",
+    "pk.mode": "record_key",
+    "auto.create": "true",
+    "auto.evolve": "true",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "true",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+    "transforms": "unwrap,route",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.drop.tombstones": "true",
+    "transforms.route.type": "org.apache.kafka.connect.transforms.RegexRouter",
+    "transforms.route.regex": "fpl\\.${BRONZE_SCHEMA}\\.(.*)",
+    "transforms.route.replacement": "sink_$$1"
+  }
+}

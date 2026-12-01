@@ -1,0 +1,184 @@
+version: 2
+
+models:
+  - name: dim__players
+    description: >
+      Player dimension: current-state attributes joined to team and position. Includes
+      points_per_million, which is NOT meaningful pre-GW1 (see inline model comment) —
+      total_points carries over last season's final total until GW1 resets it. Shared/conformed
+      across every gold mart (see gold/marts/) — lives here in gold/star/, not inside any one
+      mart's folder.
+    columns:
+      - name: player_id
+        description: FPL player ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_id
+        description: FK to dim__teams.team_id.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim__teams')
+                field: team_id
+      - name: status
+        description: >
+          Player availability: a=available, i=injured, d=doubtful, s=suspended,
+          n=not available (e.g. ineligible to face parent club).
+          u (unavailable/left the league) is filtered out upstream in slvr__players, so it
+          should never appear here. See status_label for the human-readable form.
+        tests:
+          - accepted_values:
+              arguments:
+                values: ["a", "i", "d", "s", "n"]
+      - name: status_label
+        description: Human-readable form of status (Available/Injured/Doubtful/Suspended/Not available).
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Available", "Injured", "Doubtful", "Suspended", "Not available"]
+      - name: defensive_contribution
+        description: >
+          Season-cumulative count of defensive actions counted toward the FPL 2026/27 defensive
+          contribution points mechanic (DEF: 2pts/match at 10+ combined clearances, blocks,
+          interceptions, tackles; MID/FWD: 2pts/match at 12+ of those plus ball recoveries).
+          This column is the season-cumulative count, not a per-match threshold flag — see
+          project memory (fpl-analytics scoring rules) for the full rule. NOT meaningful
+          pre-GW1: like total_points and minutes, it carries over last season's final total
+          until GW1 resets it (confirmed 2026-08-17).
+      - name: penalties_order
+        description: >
+          1 = primary penalty taker for their club, 2 = backup, etc; null = not on penalty
+          duty. Live current-season squad-role info from the API, not a season-cumulative stat
+          — no pre-GW1 caveat, unlike most other fields on this model.
+
+  - name: dim__teams
+    description: >
+      Team dimension: current-state attributes for each Premier League team. Shared/conformed
+      across every gold mart.
+    columns:
+      - name: team_id
+        description: FPL team ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: fct__player_gameweek_performance
+    description: >
+      Central fact table: one row per player per gameweek (points, minutes, price, ownership
+      count, bonus, ICT index). Correctly empty until GW1 is played. Shared/conformed across
+      every gold mart.
+    columns:
+      - name: player_id
+        description: >
+          FK to brnz__players.player_id (player identity), not dim__players.player_id —
+          dim__players excludes status='u' (unavailable/left the league) players by design,
+          but a fact row for a player who has since left is still valid history.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('brnz__players')
+                field: player_id
+      - name: gameweek
+        description: FPL gameweek number this row's stats were recorded in.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "player_id || '-' || gameweek"
+
+  - name: fct__fixtures
+    description: >
+      Fixture fact table, with difficulty ratings and team names joined in for readability.
+      Shared/conformed across every gold mart.
+    columns:
+      - name: fixture_id
+        description: FPL fixture ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_h_id
+        description: FK to dim__teams.team_id — the home team.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim__teams')
+                field: team_id
+      - name: team_a_id
+        description: FK to dim__teams.team_id — the away team.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim__teams')
+                field: team_id
+
+  - name: dim__my_team
+    description: >
+      One row per team_id: current state (bank, squad value, overall rank) plus a career
+      summary (seasons played, best season) derived from slvr__my_team_season_history.
+      Personal data, not shared/public — unlike dim__players/dim__teams above, only
+      gold/marts/my_team_mart/ reads this, but it lives in gold/star/ regardless (2026-08-19):
+      any dim/fact table belongs here, and gold/marts/ is reserved for rpt__ analysis outputs
+      built on top of the star schema, not for storing the dims/facts themselves. Two rows as
+      of 2026-08-19 - FPL_TEAM_ID (your real squad) and the optional AI_TEAM_ID (a second FPL
+      entry mirroring the squad optimizer's picks) - distinguished by
+      team_label.
+    columns:
+      - name: team_id
+        description: FPL team (entry) ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_label
+        description: >
+          'real' (FPL_TEAM_ID) or 'optimizer' (AI_TEAM_ID) - derived from the real_team_id/
+          ai_team_id dbt vars (dbt_project.yml, sourced from .env) via the team_label() macro
+          (macros/team_label.sql), not stored data. 'unknown' if a team_id shows up that
+          matches neither (shouldn't happen in practice - ingest_team.py only ever lands the
+          two configured IDs).
+
+  - name: fct__my_team_gameweek_picks
+    description: >
+      One row per team_id per player per gameweek in that team's squad, joined against
+      dim__players/fct__player_gameweek_performance above for player identity and actual
+      gameweek performance. Correctly empty until GW1 is played. Personal data, not
+      shared/public — see dim__my_team above for why it still lives in gold/star/ rather than
+      gold/marts/my_team_mart/, and for what team_label means.
+    columns:
+      - name: team_id
+        description: FK to dim__my_team.team_id.
+        tests:
+          - not_null
+      - name: team_label
+        description: "'real' or 'optimizer' — see dim__my_team.team_label."
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+      - name: player_id
+        description: FK to dim__players.player_id.
+        tests:
+          - not_null
+      - name: is_captain
+        description: True if this player was captained that gameweek (points doubled, multiplier=2).
+      - name: is_vice_captain
+        description: True if this player was vice-captain that gameweek.
+      - name: multiplier
+        description: 0 if benched, 1 if playing, 2 if captained, 3 if triple-captained (chip).
+      - name: player_gameweek_points
+        description: This player's actual points that gameweek, from fct__player_gameweek_performance.
+      - name: points_contributed
+        description: player_gameweek_points * multiplier — this player's actual contribution to my team's score.
+      - name: team_gameweek_points
+        description: This team's total points that gameweek (same value on every row for that team/gameweek).
+      - name: transfer_cost
+        description: >
+          Points deducted that gameweek for transfers beyond the free allowance (-4 per extra
+          transfer) — same value on every row for that team/gameweek. Read by
+          rpt__optimizer_predicted_vs_actual to separate "was the projection accurate" from
+          "did transfer hits eat into the actual score".
+    tests:
+      - unique:
+          column_name: "team_id || '-' || gameweek || '-' || player_id"

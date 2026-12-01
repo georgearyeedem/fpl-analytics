@@ -1,0 +1,65 @@
+version: 2
+
+models:
+  - name: rpt__my_current_squad
+    description: >
+      Each team's most recent gameweek's 15-player squad (real and, if AI_TEAM_ID is set,
+      optimizer — see gold/star/'s dim__my_team.team_label). Correctly empty until GW1 is
+      played.
+    columns:
+      - name: team_id
+        description: FK to dim__my_team.team_id (gold/star/).
+      - name: team_label
+        description: "'real' or 'optimizer' — see gold/star/dim__my_team.team_label."
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - not_null
+
+  - name: rpt__my_free_transfers
+    description: >
+      How many free transfers each team (real and, if AI_TEAM_ID is set, optimizer) has
+      available for its next deadline, reconstructed from transfers_made/transfer_cost history
+      per the real FPL rolling-bank rule (1/week, capped at fpl_max_banked_free_transfers).
+      Correctly empty until GW1 is played (no gameweek history to walk yet).
+    columns:
+      - name: team_id
+        description: FK to dim__my_team.team_id (gold/star/).
+        tests:
+          - not_null
+          - unique
+      - name: next_gameweek
+        description: The upcoming gameweek this free-transfer count applies to.
+        tests:
+          - not_null
+      - name: free_transfers_available
+        description: >
+          Free transfers available for next_gameweek, before any are used. 1-5 per the real
+          FPL cap.
+        tests:
+          - not_null
+
+  - name: rpt__my_squad_sell_prices
+    description: >
+      What each player in each tracked squad would actually sell for right now — purchase price
+      plus half of any rise, rounded down to £0.1m, or today's price if it has fallen (FPL's own
+      rule). Extracted 2026-09-22 from rpt__my_transfer_suggestions so the squad builder's budget
+      display and the transfer suggestions share one definition. See the model's own comment for
+      how a purchase price is recovered and the Free Hit gap it can't cover.
+    columns:
+      - name: team_id
+        description: FK to dim__my_team.team_id (gold/star/).
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - not_null
+      - name: price
+        description: Today's live price.
+      - name: purchase_price
+        description: What this team paid — most recent transfer-in cost, else the price at the team's started_event gameweek, else today's price.
+        tests:
+          - not_null
+      - name: sell_price
+        description: The FPL sell price — this, plus bank, is what a replacement has to fit inside.
+        tests:
+          - not_null

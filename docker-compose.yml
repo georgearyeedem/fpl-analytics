@@ -1,0 +1,268 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: fpl-postgres
+    restart: unless-stopped
+    # wal_level=logical is required for Debezium's Postgres CDC connector (pgoutput plugin) —
+    # see the optional `cdc` profile below. Harmless if the cdc stack is never started.
+    # max_slot_wal_keep_size caps how much WAL Postgres will retain for a replication slot
+    # while its consumer (Debezium) is disconnected/down - without this, an extended CDC outage
+    # could grow WAL unboundedly and fill the disk. Once the cap is exceeded, Postgres drops the
+    # slot's oldest retained WAL and the slot becomes invalid, requiring the source connector to
+    # be re-registered (a full re-snapshot) - an acceptable tradeoff at this hobby scale versus
+    # unbounded disk growth. 1GB is comfortably more than a normal ingestion run produces.
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=4", "-c", "max_wal_senders=4", "-c", "max_slot_wal_keep_size=1GB"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fpl_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fpl_password}
+      POSTGRES_DB: ${POSTGRES_DB:-fpl_analytics}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - fpl-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fpl_user} -d ${POSTGRES_DB:-fpl_analytics}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # --- Optional CDC/streaming stack: `docker compose --profile cdc up -d --build` ---
+  # Debezium watches bronze.* in `postgres` (source) and streams row changes through Kafka into
+  # `postgres-sink` via the Confluent JDBC sink connector — a hobby-scale mirror of a real
+  # Postgres/Oracle -> Kafka -> warehouse CDC pipeline.
+  postgres-sink:
+    image: postgres:16
+    container_name: fpl-postgres-sink
+    profiles: ["cdc"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SINK_POSTGRES_USER:-fpl_sink_user}
+      POSTGRES_PASSWORD: ${SINK_POSTGRES_PASSWORD:-fpl_sink_password}
+      POSTGRES_DB: ${SINK_POSTGRES_DB:-fpl_analytics_sink}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - fpl-postgres-sink-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SINK_POSTGRES_USER:-fpl_sink_user} -d ${SINK_POSTGRES_DB:-fpl_analytics_sink}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: fpl-kafka
+    profiles: ["cdc"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:29092:29092"
+    volumes:
+      # Default log.dirs is /tmp/kraft-combined-logs, inside the container's ephemeral writable
+      # layer — every topic (including Connect's own offsets/config/status topics) was silently
+      # wiped on every `docker compose up` recreate. A named volume makes broker state durable
+      # across restarts, same as the Postgres services already have.
+      - fpl-kafka-data:/var/lib/kafka/data
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      CLUSTER_ID: fpl-hobby-kafka-cluster-1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # bronze.bootstrap_static lands as one big JSONB blob per snapshot (~1.7MB+ for ~600
+      # players), comfortably over Kafka's 1MB default message cap — raise it broker-side.
+      KAFKA_MESSAGE_MAX_BYTES: 10485760
+      KAFKA_REPLICA_FETCH_MAX_BYTES: 10485760
+
+  kafka-connect:
+    build: ./kafka/connect
+    container_name: fpl-kafka-connect
+    profiles: ["cdc"]
+    restart: unless-stopped
+    depends_on:
+      - kafka
+      - postgres
+      - postgres-sink
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: fpl-connect
+      CONFIG_STORAGE_TOPIC: fpl_connect_configs
+      OFFSET_STORAGE_TOPIC: fpl_connect_offsets
+      STATUS_STORAGE_TOPIC: fpl_connect_statuses
+      # match the broker's larger message size on both the producer side (source connector
+      # publishing bronze.bootstrap_static) and consumer side (sink connector reading it back).
+      # debezium/connect only picks up arbitrary property overrides via the CONNECT_ prefix.
+      CONNECT_PRODUCER_MAX_REQUEST_SIZE: 10485760
+      CONNECT_CONSUMER_MAX_PARTITION_FETCH_BYTES: 10485760
+      CONNECT_CONSUMER_FETCH_MAX_BYTES: 10485760
+
+  # Web UI for browsing topics/messages/consumer groups and connector status — the maintained
+  # community fork of the (now source-available) kafka-ui project. http://localhost:8080
+  kafbat-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: fpl-kafbat-ui
+    profiles: ["cdc"]
+    restart: unless-stopped
+    depends_on:
+      - kafka
+      - kafka-connect
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: fpl
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: fpl-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+
+  # --- Optional Airflow orchestration: `docker compose --profile airflow up -d --build` ---
+  # Replaces scripts/run_pipeline.ps1 + Task Scheduler long-term with a
+  # real DAG (ingestion -> dbt build). `standalone` mode (webserver + scheduler + triggerer in
+  # one process) rather than the full multi-service Celery/K8s layout - overkill for one DAG on a
+  # hobby box. Its own Postgres metadata DB, kept separate from `postgres` (the project's actual
+  # data) for the same reason the CDC sink stays separate - don't mix orchestrator internal state
+  # with project data.
+  airflow-postgres:
+    image: postgres:16
+    container_name: fpl-airflow-postgres
+    profiles: ["airflow"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    ports:
+      # 5434, not 5432/5433 - those are already taken by the main postgres and the CDC sink.
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - fpl-airflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    container_name: fpl-airflow
+    profiles: ["airflow"]
+    restart: unless-stopped
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    ports:
+      # 8081, not 8080 - avoids clashing with kafbat-ui (cdc profile) if both ever run together.
+      - "127.0.0.1:8081:8080"
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      # Overrides the project's own POSTGRES_HOST default (localhost, correct for scripts run on
+      # the host) - inside this container, the data Postgres is reachable at its Compose service
+      # name. POSTGRES_USER/PASSWORD/DB come from the mounted .env below, picked up
+      # automatically by scripts/config.py's load_dotenv() (ingest.py/ingest_team.py).
+      POSTGRES_HOST: postgres
+      # FPL_TEAM_ID/AI_TEAM_ID are passed explicitly (not left to the mounted .env like the
+      # settings above) because dbt's own env_var() needs them too (macros/team_label.sql,
+      # added 2026-08-19) - dbt's automatic .env auto-discovery is cwd-dependent and didn't
+      # find /opt/project/.env from the BashOperator task's actual working directory, silently
+      # resolving both to '' and labeling every team 'unknown' (caught live: a real DAG-
+      # triggered build showed team_label='unknown' for both teams). ${FPL_TEAM_ID}/
+      # ${AI_TEAM_ID} here are Compose's own variable substitution, sourced from the .env file
+      # in this same directory (a separate mechanism from python-dotenv/dbt's own .env loading)
+      # - reliable regardless of the task's cwd inside the container.
+      FPL_TEAM_ID: ${FPL_TEAM_ID}
+      AI_TEAM_ID: ${AI_TEAM_ID}
+      # Without this, the webserver's admin password lives at the default path inside the
+      # container's writable layer (not a mounted volume) - `standalone` regenerates a new
+      # random one on every container recreate (e.g. after an image rebuild), which is what
+      # happened 2026-08-19. Pointing it at the mounted airflow-auth-data volume below makes
+      # the same admin password persist across rebuilds instead.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/persistent/simple_auth_manager_passwords.json.generated
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - .:/opt/project
+      - airflow-auth-data:/opt/airflow/persistent
+    command: standalone
+
+  # --- Optional dashboards: `docker compose --profile bi up -d` ---
+  # Metabase, point-and-click BI on top of gold_star/gold_marts.
+  # Uses Metabase's own embedded H2 app-db (the default when MB_DB_TYPE isn't set) rather than a
+  # second Postgres container - memory is limited on an 8GB machine (confirmed
+  # 2026-08-19, not upgradeable), so avoiding an extra Postgres instance for Metabase's own
+  # metadata matters here. H2 is a real tradeoff (no easy way to inspect/back up Metabase's own
+  # config outside its container, unlike a Postgres-backed app-db) - acceptable for a personal,
+  # single-user dashboard tool where the actual data of interest lives in `postgres`, not in
+  # Metabase's own metadata.
+  metabase:
+    image: metabase/metabase:v0.51.10
+    container_name: fpl-metabase
+    profiles: ["bi"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # 3001, not Metabase's default 3000 - avoids clashing with any other local dev server
+      # already using 3000 (a common Node/React default).
+      - "127.0.0.1:3001:3000"
+    volumes:
+      - metabase-data:/metabase-data
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+
+  # Drag-and-drop draft-squad builder (Phase 11, 2026-08-20) - always on (not profiled) since
+  # it's the primary way to edit which squad is "active" for gold_marts.int_active_squad /
+  # rpt__my_squad_projected to read, same tier as postgres itself.
+  squad-builder:
+    build:
+      context: .
+      dockerfile: scripts/squad_builder/Dockerfile
+    container_name: fpl-squad-builder
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      # Overrides the project's own POSTGRES_HOST default (localhost/127.0.0.1, correct for
+      # scripts run on the host) - inside this container, postgres is reachable at its Compose
+      # service name, same override the airflow service above uses.
+      POSTGRES_HOST: postgres
+      # Passed explicitly, not left to config.py's load_dotenv() (added 2026-08-24, caught
+      # before it shipped - same class of bug the airflow service's own FPL_TEAM_ID comment
+      # above already flagged for dbt's env_var()): this container's WORKDIR is
+      # /opt/project, but only ./scripts is mounted in, not the top-level .env file itself -
+      # load_dotenv()'s cwd-relative search would find nothing inside the container, so
+      # api.py's new /api/real-squad, /api/free-transfers, and seed_from_real would all
+      # silently see fpl_team_id = "" and 400. ${FPL_TEAM_ID}/${AI_TEAM_ID} here are
+      # Compose's own variable substitution, sourced from the .env file in this same
+      # directory - reliable regardless of the container's cwd.
+      FPL_TEAM_ID: ${FPL_TEAM_ID}
+      AI_TEAM_ID: ${AI_TEAM_ID}
+    volumes:
+      # Mounted, not baked in by the Dockerfile's COPY alone - so editing api.py or the
+      # static/ frontend takes effect on container restart without an image rebuild, same
+      # convenience the airflow service's own repo mount gives its DAGs/scripts.
+      - ./scripts:/opt/project/scripts
+
+volumes:
+  fpl-postgres-data:
+    external: true
+  fpl-postgres-sink-data:
+  fpl-kafka-data:
+  fpl-airflow-postgres-data:
+  airflow-auth-data:
+  metabase-data:

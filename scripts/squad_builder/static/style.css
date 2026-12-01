@@ -1,0 +1,408 @@
+:root {
+  --bg: #0f1420; --panel: #171d2b; --panel2: #1d2536; --border: #2a3345;
+  --fg: #e7ecf6; --muted: #8b96ab; --accent: #3ac0a0; --danger: #d9534f;
+  --gkp: #d7ab5c; --def: #4fa8e0; --mid: #6fd6a0; --fwd: #e0715c;
+  --gw1: #3ac0a0; --gw2: #9d7bea; --gw3: #e0a13c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 1.2rem; margin: 0; }
+h2 { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 1rem 0 0.5rem; }
+
+.topbar {
+  display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between;
+  padding: 0.8rem 1.2rem; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.squad-picker, .squad-actions { display: flex; gap: 0.5rem; align-items: center; }
+select, input, button {
+  background: var(--panel2); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 0.4rem 0.7rem; font: inherit;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #06231c; border-color: var(--accent); font-weight: 600; }
+button.danger:hover { border-color: var(--danger); color: var(--danger); }
+#hideSquadBtn.active { background: var(--accent); color: #06231c; border-color: var(--accent); font-weight: 600; }
+.badge {
+  background: var(--accent); color: #06231c; font-weight: 700; font-size: 0.72rem;
+  text-transform: uppercase; letter-spacing: 0.06em; padding: 0.25rem 0.6rem; border-radius: 999px;
+}
+.badge-optimizer { background: var(--gkp); }
+#viewOptimizerBtn.active { background: var(--gkp); color: #241a05; border-color: var(--gkp); font-weight: 600; }
+/* Read-only preview mode: the pitch/bench/squad-management controls all get frozen while
+   showing the optimizer's own pick, so nothing here is mistaken for (or can accidentally
+   mutate) the user's actual squad - only "View optimizer pick" itself (and the squad-actions
+   row it lives outside of) stays interactive, to toggle back. */
+.viewing-optimizer #squadPanel { pointer-events: none; }
+.viewing-optimizer #poolList .add-btn { pointer-events: none; opacity: 0.35; }
+.viewing-optimizer #squadSelect,
+.viewing-optimizer #newSquadBtn,
+.viewing-optimizer #renameSquadBtn,
+.viewing-optimizer #deleteSquadBtn,
+.viewing-optimizer #hideSquadBtn,
+.viewing-optimizer #activateBtn,
+.viewing-optimizer #saveBtn,
+.viewing-optimizer #chipButtons button {
+  pointer-events: none; opacity: 0.5;
+}
+
+.summary {
+  display: flex; flex-wrap: wrap; gap: 1.5rem; padding: 0.6rem 1.2rem; background: var(--panel);
+  border-bottom: 1px solid var(--border); font-size: 0.85rem; color: var(--fg);
+}
+.sum-lab { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; margin-right: 0.3rem; }
+#budgetRemaining.over-budget { color: var(--danger); font-weight: 700; }
+.real-diff-summary {
+  padding: 0.15rem 0.6rem; border-radius: 999px; background: var(--panel-alt, rgba(255,255,255,0.06));
+  font-size: 0.8rem;
+}
+.real-diff-summary.has-hit { color: var(--danger); font-weight: 700; background: rgba(217, 83, 79, 0.12); }
+.errors {
+  margin: 0; padding: 0.6rem 1.2rem; background: rgba(217, 83, 79, 0.12);
+  border-bottom: 1px solid var(--danger); color: #ffb3b0; font-size: 0.82rem; list-style: none;
+}
+.errors li::before { content: "⚠ "; }
+
+.layout { display: grid; grid-template-columns: 1fr 380px; gap: 1.2rem; padding: 1.2rem; }
+/* Hides picks/price/position info before a screenshot - pool stays visible/usable. */
+body.squad-hidden .summary, body.squad-hidden #errors, body.squad-hidden #squadPanel { display: none; }
+body.squad-hidden .layout { grid-template-columns: 1fr; }
+.squad-panel, .pool-panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; }
+
+.slot-list { display: flex; flex-wrap: wrap; gap: 0.5rem; min-height: 3rem; }
+.pool-list { flex-direction: column; flex-wrap: nowrap; max-height: 70vh; overflow-y: auto; overflow-x: hidden; }
+
+.formation { font-size: 0.78rem; font-weight: 400; color: var(--accent); text-transform: none; letter-spacing: 0; margin-left: 0.4rem; }
+
+/* Real pitch layout - one row per position (FWD at top, GKP at bottom, matching the FPL
+   app's own convention) so the shape of the squad IS the formation (3-4-3, 4-5-1, etc),
+   not just a list. Each row is its own drop zone, position-locked in app.js. */
+.pitch {
+  /* No-green option, for comparison against the pitch-green version - plain, matches the
+     rest of the app's panel styling. */
+  background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 10px; padding: 1rem 0.5rem;
+  display: flex; flex-direction: column; gap: 0.9rem; position: relative;
+}
+.pitch-row {
+  flex-wrap: wrap; justify-content: center; gap: 0.6rem 0.5rem; min-height: 0;
+  position: relative; z-index: 1;
+}
+.pitch-row .card { width: 148px; }
+.pitch-row .card-gws { font-size: 0.63rem; }
+
+/* Bench GK sub is its own fixed slot, separate from the 3 outfield subs - matches real FPL:
+   the GK sub can only ever replace the starting GKP, never an outfield starter, so it isn't
+   part of the 1/2/3 substitution order the outfield subs have. */
+.bench-row { display: flex; gap: 1rem; align-items: flex-start; }
+.bench-slot { min-height: 3rem; }
+#benchGk { padding-right: 1rem; border-right: 1px dashed var(--border); flex: 0 0 auto; }
+#benchSubs { flex: 1; }
+
+.card {
+  display: flex; flex-direction: column; gap: 0.35rem;
+  background: var(--panel2); border: 1px solid var(--border); border-left: 4px solid var(--muted);
+  border-radius: 8px; padding: 0.45rem 0.6rem; cursor: grab; width: 205px;
+}
+.pool-list .card { width: auto; flex-direction: row; align-items: center; justify-content: space-between; }
+.card-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card.pos-GKP { border-left-color: var(--gkp); }
+.card.pos-DEF { border-left-color: var(--def); }
+.card.pos-MID { border-left-color: var(--mid); }
+.card.pos-FWD { border-left-color: var(--fwd); }
+.card-main { display: flex; flex-direction: column; overflow: hidden; }
+.card-name { font-weight: 600; font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Team name (highly variable length - "Sunderland", "Nott'm Forest", ...) truncates on its
+   own; price (and ownership, when shown) is fixed-width and never truncates, so a long team
+   name can no longer push the price itself off the edge and clip it to a bare "£5....". */
+.card-meta { font-size: 0.72rem; color: var(--muted); display: flex; gap: 0.3rem; min-width: 0; }
+.card-meta-team { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.card-meta-price { flex: 0 0 auto; white-space: nowrap; }
+.price-watch { margin-left: 0.2rem; display: inline-flex; vertical-align: middle; }
+.price-watch-up { color: var(--accent); }
+.price-watch-down { color: var(--danger); }
+/* Confirmed (already happened) gets a filled circular chip so the SOLID icon reads as a
+   settled fact at a glance; candidate (predicted) stays a bare icon, no chip - the shape
+   difference (solid triangle vs open chevron, see PRICE_WATCH_ICON) already carries the
+   certainty distinction, the chip just reinforces it for the higher-stakes "already
+   happened" case. */
+.price-watch-confirmed {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 50%; padding: 0.1rem;
+}
+.pool-list .card-meta { min-width: 0; }
+.card-gws { font-size: 0.68rem; white-space: normal; line-height: 1.35; margin-top: 0.15rem; display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.gw-chip { padding: 0.05rem 0.32rem; border-radius: 4px; background: var(--panel); white-space: nowrap; }
+.gw-chip b { font-weight: 700; }
+.gw-chip.gw-slot-0 { color: var(--gw1); }
+.gw-chip.gw-slot-1 { color: var(--gw2); }
+.gw-chip.gw-slot-2 { color: var(--gw3); }
+.gw-chip.gw-total { color: var(--fg); background: var(--panel2); border: 1px solid var(--border); }
+.gw-chip.captain-suggestion { border: none; cursor: pointer; font: inherit; color: inherit; }
+.gw-chip.captain-suggestion:hover { background: var(--panel2); }
+.gw-chip.captain-suggestion.is-captain { background: var(--panel2); border: 1px solid var(--border); font-weight: 700; }
+.gw-chip.captain-suggestion .rank { opacity: 0.6; margin-right: 0.15rem; }
+.fit-badge {
+  display: inline-block; margin-top: 0.15rem; font-size: 0.65rem; font-weight: 700;
+  padding: 0.05rem 0.35rem; border-radius: 4px; letter-spacing: 0.03em; width: fit-content;
+}
+.fit-badge.fit-i, .fit-badge.fit-s { background: rgba(217, 83, 79, 0.18); color: #ff8b87; }
+.fit-badge.fit-d { background: rgba(215, 171, 92, 0.18); color: var(--gkp); }
+.fit-badge.fit-a { background: rgba(58, 192, 160, 0.18); color: var(--accent); }
+.card-controls { display: flex; gap: 0.2rem; }
+.cap-btn, .info-btn, .add-btn, .swap-btn, .swap-target-btn, .paid-btn {
+  width: 1.4rem; height: 1.4rem; padding: 0; border-radius: 50%; font-size: 0.7rem;
+  line-height: 1;
+}
+.cap-btn { display: none; }
+.slot-list[data-zone="xi"] .cap-btn { display: inline-block; }
+/* Fixtures lookup makes sense for a player wherever they're shown - pool, XI, or bench. */
+.info-btn { display: inline-block; font-style: italic; font-weight: 700; }
+/* Manual purchase-price override (added 2026-08-28) - only meaningful for a player actually
+   in the squad (pool cards have no purchase price yet, since they haven't been bought). Same
+   zone-gated display pattern as remove-btn below. */
+.paid-btn { display: none; color: var(--gw2); border-color: var(--gw2); font-weight: 700; }
+.slot-list[data-zone="xi"] .paid-btn,
+.slot-list[data-zone="bench"] .paid-btn { display: inline-block; }
+/* Click-to-add is only meaningful from the pool - a player already on the pitch/bench
+   is added, so it shows the remove control instead (see .remove-btn below). */
+.add-btn { display: none; color: var(--accent); border-color: var(--accent); font-weight: 700; }
+.slot-list[data-zone="pool"] .add-btn { display: inline-block; }
+/* Pool always shows every player now, including ones already in your squad (previously
+   they were just filtered out of the list entirely - the only way to browse/search the
+   full player list was to keep an empty "scratch" squad active). An already-placed pool
+   card dims and swaps its add button for a plain tick instead - same zone/state-gated
+   display pattern as swap-btn/swap-target-btn, not a new mechanism. */
+.selected-tick {
+  display: none; width: 1.4rem; height: 1.4rem; border-radius: 50%; align-items: center;
+  justify-content: center; color: var(--muted); border: 1px solid var(--border);
+}
+.slot-list[data-zone="pool"] .card.already-selected .selected-tick { display: inline-flex; }
+.slot-list[data-zone="pool"] .card.already-selected .add-btn { display: none; }
+.card.already-selected { opacity: 0.45; }
+/* Click-based substitution as a guaranteed-reliable alternative to drag-and-drop (which can
+   be finicky depending on browser/input device) - only meaningful for a bench player being
+   subbed INTO the XI, so only shown on bench cards. */
+/* SVG icon, not a font glyph - the two Unicode arrow characters tried here previously
+   (⇅, then plain "II" text) both turned out to render inconsistently or near-invisibly
+   depending on the user's system font, so this draws its own shape instead of depending on
+   whatever glyph the browser's font fallback happens to pick. */
+.swap-btn, .swap-target-btn { color: var(--gkp); border-color: var(--gkp); }
+.swap-btn svg, .swap-target-btn svg { display: block; }
+.swap-btn { display: none; align-items: center; justify-content: center; }
+.slot-list[data-zone="bench"] .swap-btn { display: inline-flex; }
+.card.pending-swap { outline: 2px solid var(--gkp); box-shadow: 0 0 0 3px rgba(215, 171, 92, 0.3); }
+/* Only appears on same-position XI cards once a bench sub is armed (app.js toggles
+   .swap-eligible) - a real button, not a bare-card click target, because Sortable's
+   forceFallback swallows mousedown/click on anything not in its own filter list (the same
+   reason cap-btn/remove-btn/etc. all need to be there too). */
+.swap-target-btn { display: none; align-items: center; justify-content: center; }
+.card.swap-eligible .swap-target-btn { display: inline-flex; }
+.remove-btn { display: none; color: var(--danger); border-color: transparent; }
+.slot-list[data-zone="xi"] .remove-btn,
+.slot-list[data-zone="bench"] .remove-btn { display: inline-block; }
+.remove-btn:hover { border-color: var(--danger); }
+.cap-btn.active[data-role="captain"] { background: var(--accent); color: #06231c; border-color: var(--accent); }
+.cap-btn.active[data-role="vice"] { background: var(--gkp); color: #241a05; border-color: var(--gkp); }
+/* Same circular badge as the on-card captain (C) button, reused inline in prose so "the
+   captain" always reads as the same visual mark wherever it appears. */
+.c-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.1rem; height: 1.1rem; border-radius: 50%; background: var(--accent);
+  color: #06231c; font-size: 0.62rem; font-weight: 700; vertical-align: -0.15em;
+}
+
+.pool-controls { display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 0.7rem; }
+.pool-search-row { display: flex; gap: 0.5rem; }
+.pool-search-row #poolSearch { flex: 1; min-width: 0; }
+.pos-tabs { display: flex; gap: 0.3rem; }
+.pos-tabs button.active { background: var(--accent); color: #06231c; border-color: var(--accent); }
+.pool-sort-filter {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem 1rem;
+  font-size: 0.78rem; color: var(--muted);
+}
+.pool-sort-filter label.fl-wide { grid-column: 1 / -1; }
+.pool-sort-filter label { display: flex; align-items: center; gap: 0.4rem; }
+.pool-sort-filter .fl-lab { flex: 0 0 6.5rem; text-align: right; }
+.pool-sort-filter select, .pool-sort-filter input { padding: 0.25rem 0.4rem; font-size: 0.78rem; flex: 1; min-width: 0; }
+.range-filter .range-inputs { display: flex; align-items: center; gap: 0.4rem; flex: 1; min-width: 0; }
+.range-filter input[type="number"] { flex: 0 0 3.6rem; min-width: 0; }
+.range-filter .range-slider { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
+.range-filter .range-to { flex: 0 0 auto; color: var(--muted); }
+
+.team-filter { position: relative; flex: 1; min-width: 0; }
+.team-filter-btn { width: 100%; text-align: left; font-size: 0.78rem; padding: 0.25rem 0.4rem; }
+.team-filter-btn.active { border-color: var(--accent); color: var(--accent); }
+/* position: fixed, not absolute - its top/left/width are computed in JS from the button's
+   own bounding rect each time it opens (see positionTeamFilterPanel in app.js), so it always
+   floats correctly above the pool list regardless of ancestor overflow/scroll and never gets
+   clipped or dragged along by a parent's static layout. */
+.team-filter-panel {
+  position: fixed; z-index: 50;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 0.5rem; max-height: 16rem; overflow-y: auto;
+  display: grid; grid-template-columns: 1fr 1fr; gap: 0.15rem 0.5rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+/* Same gotcha as .modal-overlay: a plain author-stylesheet "display: grid" always beats the
+   browser's own "[hidden] { display: none }" UA rule regardless of the hidden attribute, so
+   without this the panel stayed visible permanently from page load - toggling `hidden` in
+   JS was having no visual effect at all. */
+.team-filter-panel[hidden] { display: none; }
+.team-filter-panel label {
+  display: flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; padding: 0.15rem 0.2rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+.team-filter-panel .team-filter-actions {
+  grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 0.5rem;
+  padding-bottom: 0.35rem; margin-bottom: 0.35rem; border-bottom: 1px solid var(--border);
+}
+.team-filter-panel .team-filter-actions button { font-size: 0.72rem; padding: 0.2rem 0.5rem; }
+
+.compare-optimizer-toggle {
+  display: flex; align-items: center; gap: 0.5rem; font-size: 0.82rem; color: var(--muted);
+  margin: 0 0 0.8rem;
+}
+
+/* --- Squad comparison modal --- */
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(6, 9, 16, 0.65);
+  display: flex; align-items: center; justify-content: center; padding: 1.5rem; z-index: 10;
+}
+/* The [hidden] attribute alone isn't enough - a plain author-stylesheet class like
+   ".modal-overlay { display: flex }" always outranks the browser's built-in
+   "[hidden] { display: none }" UA rule regardless of specificity, so without this the
+   overlay stayed display:flex (and kept intercepting every click on the page) even while
+   JS had hidden=true. This attribute-qualified selector has higher specificity than the
+   bare class rule above, so it wins and actually hides the overlay. */
+.modal-overlay[hidden] { display: none; }
+.modal {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 1rem 1.2rem; width: min(1100px, 95vw); max-height: 85vh; overflow-y: auto;
+}
+.modal-header { display: flex; align-items: center; justify-content: space-between; }
+.modal-header h2 { margin: 0; }
+.modal-header button { border-radius: 6px; }
+.compare-picker { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.8rem 0; }
+.compare-picker label {
+  display: flex; align-items: center; gap: 0.4rem; background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.6rem; font-size: 0.82rem;
+}
+.compare-picker input[disabled] { cursor: not-allowed; }
+/* Comparing 5+ squads (added the AI-tracked squad 2026-09-03) reliably overflows the modal
+   width - the default browser scrollbar for that was near-invisible against the dark theme
+   (thin, low-contrast, easy to miss at the very bottom of the modal). Styled explicitly for
+   both engines, and the row-label column is pinned via position: sticky so it stays legible
+   while scrolling right through squad columns instead of scrolling out of view with them. */
+.compare-results {
+  overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--muted) var(--panel2);
+}
+.compare-results::-webkit-scrollbar { height: 10px; }
+.compare-results::-webkit-scrollbar-track { background: var(--panel2); border-radius: 6px; }
+.compare-results::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 6px; }
+.compare-results::-webkit-scrollbar-thumb:hover { background: var(--fg); }
+.compare-table { border-collapse: collapse; width: 100%; font-size: 0.82rem; }
+.compare-table th, .compare-table td { border: 1px solid var(--border); padding: 0.4rem 0.6rem; text-align: left; white-space: nowrap; }
+.compare-table th { color: var(--muted); font-weight: 600; background: var(--panel2); }
+.compare-table th:first-child, .compare-table td:first-child {
+  position: sticky; left: 0; background: var(--panel); z-index: 1;
+}
+.compare-table th:first-child { background: var(--panel2); z-index: 2; }
+.compare-table td .card-gws { display: inline-flex; }
+
+/* --- Recommended transfers modal --- */
+.transfer-suggestion-list { display: flex; flex-direction: column; gap: 0.5rem; margin: 0.8rem 0; }
+.transfer-suggestion {
+  display: flex; align-items: flex-start; gap: 0.6rem; background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 0.6rem 0.7rem; cursor: pointer;
+}
+.transfer-suggestion input[type="checkbox"] { margin-top: 0.2rem; }
+.transfer-suggestion-body { display: flex; flex-direction: column; gap: 0.15rem; font-size: 0.85rem; }
+.transfer-suggestion-swap { font-weight: 600; }
+.transfer-suggestion-swap .out { color: var(--danger); }
+.transfer-suggestion-swap .in { color: var(--accent); }
+.transfer-suggestion-detail { color: var(--muted); font-size: 0.78rem; }
+.transfer-suggestion-summary {
+  border-top: 1px solid var(--border); padding-top: 0.7rem; font-size: 0.85rem;
+  display: flex; flex-direction: column; gap: 0.25rem;
+}
+.transfer-suggestion-summary .hit { color: var(--danger); font-weight: 700; }
+.modal-actions { display: flex; justify-content: flex-end; margin-top: 0.8rem; }
+
+/* --- Price watch modal --- */
+#priceWatchModal .modal { width: min(680px, 100%); }
+.price-watch-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.price-watch-col-head { font-size: 0.85rem; margin: 0 0 0.5rem; }
+.price-watch-list { display: flex; flex-direction: column; gap: 0.4rem; max-height: 60vh; overflow-y: auto; }
+.price-watch-row {
+  display: flex; flex-direction: column; gap: 0.1rem; background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 0.5rem 0.6rem; font-size: 0.82rem;
+}
+.price-watch-name { font-weight: 600; }
+.price-watch-owned {
+  font-size: 0.65rem; font-weight: 700; color: var(--accent); border: 1px solid var(--accent);
+  border-radius: 4px; padding: 0 0.25rem; margin-left: 0.3rem;
+}
+.price-watch-meta, .price-watch-momentum { color: var(--muted); font-size: 0.75rem; }
+/* Pill chip, icon + label - candidates only reach this panel (see get_price_watch's own
+   comment: an already-happened rise/fall is filtered out before it gets here), but the
+   confirmed/candidate split is kept so the same component stays correct if that ever
+   changes, rather than hard-coding "always a candidate" into the markup. */
+.price-watch-status {
+  display: inline-flex; align-items: center; gap: 0.25rem; width: fit-content;
+  font-size: 0.7rem; font-weight: 600; padding: 0.15rem 0.45rem; border-radius: 999px;
+}
+.price-watch-status svg { flex: 0 0 auto; }
+.price-watch-status-candidate {
+  color: var(--muted); background: var(--panel); border: 1px dashed var(--border);
+}
+.price-watch-status-confirmed { color: var(--fg); border: 1px solid currentColor; }
+.price-watch-status-up.price-watch-status-confirmed { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.price-watch-status-down.price-watch-status-confirmed { color: var(--danger); background: color-mix(in srgb, var(--danger) 15%, transparent); }
+.price-watch-empty { color: var(--muted); font-size: 0.85rem; }
+
+/* --- Player fixtures modal --- */
+.modal-narrow { width: min(480px, 100%); }
+.fixture-modal-meta { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.6rem; }
+.fixture-meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.fixture-meta-status { font-size: 0.72rem; }
+.fixture-meta-news { font-size: 0.8rem; color: var(--muted); }
+.fixture-meta-stat {
+  font-size: 0.85rem; background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 6px; padding: 0.3rem 0.6rem;
+}
+.fixture-meta-stat .fl-lab { display: block; font-size: 0.65rem; }
+.fixture-list { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.8rem; }
+.fixture-row {
+  display: flex; align-items: center; gap: 0.6rem; background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 0.5rem 0.7rem; font-size: 0.85rem;
+}
+.fixture-gw { flex: 0 0 3rem; color: var(--muted); font-size: 0.75rem; text-transform: uppercase; }
+.fixture-opp { flex: 1; font-weight: 600; }
+.fixture-venue {
+  flex: 0 0 auto; font-size: 0.68rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px;
+  color: var(--muted); border: 1px solid var(--border);
+}
+.fixture-fdr {
+  flex: 0 0 1.6rem; height: 1.6rem; border-radius: 50%; display: flex; align-items: center;
+  justify-content: center; font-weight: 700; font-size: 0.78rem; color: #06231c;
+}
+.fixture-fdr.fdr-1 { background: #3ac0a0; }
+.fixture-fdr.fdr-2 { background: #7fd88a; }
+.fixture-fdr.fdr-3 { background: #d7ab5c; }
+.fixture-fdr.fdr-4 { background: #e0895c; color: #f5efe6; }
+.fixture-fdr.fdr-5 { background: #d9534f; color: #f5efe6; }
+.fixture-pts { flex: 0 0 4.5rem; text-align: right; font-weight: 700; }
+.fixture-pts .fl-lab { display: block; font-weight: 400; font-size: 0.65rem; }
+
+.sortable-ghost { opacity: 0.4; }
+
+.chip-planner { display: flex; align-items: center; gap: 0.5rem; }
+.chip-buttons { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.chip-buttons button { font-size: 0.75rem; padding: 0.15rem 0.5rem; }
+.chip-buttons button.active {
+  background: var(--accent-soft, rgba(58,192,160,0.18)); border-color: var(--accent); color: var(--accent); font-weight: 600;
+}

@@ -1,0 +1,39 @@
+version: 2
+
+sources:
+  - name: bronze
+    schema: bronze
+    tables:
+      - name: bootstrap_static
+        description: >
+          Raw FPL bootstrap-static API response, landed as one JSONB row per fetch
+          (append-only snapshot). Contains elements (players), teams, and events (gameweeks).
+      - name: fixtures
+        description: >
+          Raw FPL fixtures API response, landed as one JSONB row per fetch — the whole
+          season's fixture list as a single array in one row.
+      - name: element_summary
+        description: >
+          Raw FPL element-summary API response, one row per player per fetch. Contains
+          history (current-season gameweek-by-gameweek), history_past (prior seasons,
+          one row per season), and fixtures (this player's upcoming fixtures).
+      - name: entry
+        description: >
+          Raw FPL entry (personal team) API response, one row per fetch. Team name, overall
+          rank, bank/squad value, personal data — landed by scripts/ingestion/ingest_team.py,
+          not the public ingest.py. Team ID comes from FPL_TEAM_ID (.env, gitignored).
+      - name: entry_history
+        description: >
+          Raw FPL entry history API response, one row per fetch. Contains past (season-by-
+          season summaries, one row per season) and current (this season's gameweek-by-
+          gameweek summaries, empty until GW1) and chips (chip usage).
+      - name: entry_transfers
+        description: >
+          Raw FPL entry transfers API response, one row per fetch — the whole transfer
+          history as a single array in one row. Empty until the first transfer is made.
+      - name: entry_picks
+        description: >
+          Raw FPL entry picks API response, one row per gameweek per fetch (only landed for
+          gameweeks already played — the endpoint 404s otherwise, and ingest_team.py skips
+          those rather than landing nothing meaningful). Contains the 15-player squad,
+          captain/vice-captain, chip used, and that gameweek's team-level summary.

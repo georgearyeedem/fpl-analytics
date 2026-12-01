@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FPL Squad Builder</title>
+<link rel="stylesheet" href="style.css?v=41">
+</head>
+<body>
+<header class="topbar">
+  <h1>Squad Builder</h1>
+  <div class="squad-picker">
+    <label for="squadSelect">Squad</label>
+    <select id="squadSelect"></select>
+    <button id="newSquadBtn" type="button">+ New</button>
+    <button id="renameSquadBtn" type="button">Rename</button>
+    <button id="duplicateSquadBtn" type="button">Duplicate</button>
+    <button id="deleteSquadBtn" type="button" class="danger">Delete</button>
+    <button id="viewOptimizerBtn" type="button" title="Preview the optimizer's unconstrained best-XV rebuild on the pitch (read-only) - what you'd pick with a Wildcard/Free Hit, not a realistic weekly transfer">View best wildcard/free hit squad</button>
+    <button id="autoPickBtn" type="button" title="Rearrange these 15 into the highest-scoring legal XI for the next gameweek - formation, captain, vice and bench order. Doesn't change who's in the squad, and doesn't save until you press Save.">Auto-pick team</button>
+<button id="bestTransferBtn" type="button" title="The single best affordable same-position upgrade for this squad">Recommended transfer</button>
+    <button id="priceWatchBtn" type="button" title="Players with real transfer/ownership momentum suggesting a price rise or fall is close">Price watch</button>
+    <button id="differentialsBtn" type="button" title="Low-ownership players projecting well above their position's own baseline, and whether they'd actually upgrade one of your squads">Differentials</button>
+  </div>
+  <div class="squad-actions">
+    <span id="optimizerBadge" class="badge badge-optimizer" hidden>Viewing best wildcard/free hit squad (read-only)</span>
+    <span id="activeBadge" class="badge" hidden>Active</span>
+    <button id="hideSquadBtn" type="button" title="Hide your picks before sharing a screenshot">Hide my squad</button>
+    <button id="compareBtn" type="button">Compare squads</button>
+    <button id="activateBtn" type="button">Set as active squad</button>
+    <button id="saveBtn" type="button" class="primary">Save</button>
+  </div>
+</header>
+
+<div class="summary" id="summary">
+  <span><span class="sum-lab">Squad value</span> <span id="squadValue">£0.0m</span></span>
+  <span><span class="sum-lab">Budget</span> <span id="budgetTotal">£100.0m</span></span>
+  <span><span class="sum-lab">Remaining</span> <span id="budgetRemaining">£100.0m</span></span>
+  <span id="posSummary"></span>
+  <span id="xiSummary"></span>
+  <span><span class="sum-lab">Projected — Starting XI · <span class="c-icon">C</span> always scores 2×</span> <span id="projSummary" class="card-gws"></span></span>
+  <span><span class="sum-lab">Top captain picks</span> <span id="captainSuggestions" class="card-gws"></span></span>
+  <span id="realDiffSummary" class="real-diff-summary" hidden></span>
+  <span class="chip-planner">
+    <span class="sum-lab">Chip planned</span>
+    <div id="chipButtons" class="chip-buttons">
+      <button type="button" data-chip="wildcard" title="Unlimited free transfers this gameweek. Label only here — this tool doesn't model transfers.">Wildcard</button>
+      <button type="button" data-chip="free_hit" title="Unlimited free transfers for one gameweek, squad reverts after. Label only here — this tool doesn't model transfers.">Free Hit</button>
+      <button type="button" data-chip="bench_boost" title="Bench points count too — Projected above will include the bench.">Bench Boost</button>
+      <button type="button" data-chip="triple_captain" title="Captain scores 3× instead of 2× — Projected above will use ×3.">Triple Captain</button>
+    </div>
+  </span>
+</div>
+<ul id="errors" class="errors" hidden></ul>
+
+<main class="layout">
+  <section class="squad-panel" id="squadPanel">
+    <h2>Starting XI <span id="xiCount">(0/11)</span> <span id="formation" class="formation"></span></h2>
+    <div class="pitch" id="pitch">
+      <div class="pitch-row slot-list" data-position="FWD" data-zone="xi" id="fwdRow"></div>
+      <div class="pitch-row slot-list" data-position="MID" data-zone="xi" id="midRow"></div>
+      <div class="pitch-row slot-list" data-position="DEF" data-zone="xi" id="defRow"></div>
+      <div class="pitch-row slot-list" data-position="GKP" data-zone="xi" id="gkpRow"></div>
+    </div>
+
+    <h2>Bench <span id="benchCount">(0/4)</span></h2>
+    <div class="bench-row">
+      <div id="benchGk" class="slot-list bench-slot" data-position="GKP" data-zone="bench" title="Goalkeeper sub - can only replace the starting GKP"></div>
+      <div id="benchSubs" class="slot-list bench-slot" data-position="OUT" data-zone="bench" title="Outfield subs 1-3, in this order"></div>
+    </div>
+  </section>
+
+  <section class="pool-panel">
+    <div class="pool-controls">
+      <div class="pool-search-row">
+        <input id="poolSearch" type="search" placeholder="Search players…">
+        <button id="resetFiltersBtn" type="button" title="Clear search, position, sort and price/ownership filters">Reset filters</button>
+      </div>
+      <div class="pos-tabs" id="posTabs">
+        <button data-pos="ALL" class="active" type="button">All</button>
+        <button data-pos="GKP" type="button">GKP</button>
+        <button data-pos="DEF" type="button">DEF</button>
+        <button data-pos="MID" type="button">MID</button>
+        <button data-pos="FWD" type="button">FWD</button>
+      </div>
+      <div class="pool-sort-filter">
+        <label class="fl-wide"><span class="fl-lab">Sort</span>
+          <select id="poolSort">
+            <option value="projected_points-desc">Projected points ↓</option>
+            <option value="price-desc">Price ↓</option>
+            <option value="price-asc">Price ↑</option>
+            <option value="web_name-asc">Name A–Z</option>
+            <option value="ownership-desc">Ownership ↓</option>
+            <option value="ownership-asc">Ownership ↑</option>
+          </select>
+        </label>
+        <label class="fl-wide range-filter">
+          <span class="fl-lab">Price</span>
+          <div class="range-inputs">
+            <input id="poolMinPrice" type="number" step="0.5" min="0" max="15" placeholder="0">
+            <input id="poolMinPriceRange" class="range-slider" type="range" min="0" max="15" step="0.5" value="0">
+            <span class="range-to">to</span>
+            <input id="poolMaxPriceRange" class="range-slider" type="range" min="0" max="15" step="0.5" value="15">
+            <input id="poolMaxPrice" type="number" step="0.5" min="0" max="15" placeholder="15">
+          </div>
+        </label>
+        <label class="fl-wide range-filter">
+          <span class="fl-lab">Ownership</span>
+          <div class="range-inputs">
+            <input id="poolMinOwnership" type="number" step="1" min="0" max="100" placeholder="0">
+            <input id="poolMinOwnershipRange" class="range-slider" type="range" min="0" max="100" step="1" value="0">
+            <span class="range-to">to</span>
+            <input id="poolMaxOwnershipRange" class="range-slider" type="range" min="0" max="100" step="1" value="100">
+            <input id="poolMaxOwnership" type="number" step="1" min="0" max="100" placeholder="100">
+          </div>
+        </label>
+        <label class="fl-wide">
+          <span class="fl-lab">Team</span>
+          <div class="team-filter" id="teamFilter">
+            <button id="teamFilterBtn" type="button" class="team-filter-btn">All teams</button>
+            <div id="teamFilterPanel" class="team-filter-panel" hidden></div>
+          </div>
+        </label>
+      </div>
+    </div>
+    <div id="poolList" class="slot-list pool-list" data-zone="pool"></div>
+  </section>
+</main>
+
+<div id="compareModal" class="modal-overlay" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Compare squads <span class="formation">(pick up to 3 drafts, plus any of the toggles below)</span></h2>
+      <button id="compareCloseBtn" type="button" title="Close">✕</button>
+    </div>
+    <div id="comparePicker" class="compare-picker"></div>
+    <label class="compare-optimizer-toggle">
+      <input type="checkbox" id="compareOptimizerToggle">
+      Include the best wildcard/free hit squad
+    </label>
+    <label class="compare-optimizer-toggle">
+      <input type="checkbox" id="comparePlannedToggle">
+      Include my planned squad
+    </label>
+    <label class="compare-optimizer-toggle">
+      <input type="checkbox" id="compareRealToggle">
+      Include my real squad
+    </label>
+    <label class="compare-optimizer-toggle">
+      <input type="checkbox" id="compareAiToggle">
+      Include my AI-tracked squad
+    </label>
+    <div id="compareResults" class="compare-results"></div>
+  </div>
+</div>
+
+<div id="bestTransferModal" class="modal-overlay" hidden>
+  <div class="modal modal-narrow">
+    <div class="modal-header">
+      <h2>Recommended transfers</h2>
+      <button id="bestTransferCloseBtn" type="button" title="Close">✕</button>
+    </div>
+    <div id="bestTransferList" class="transfer-suggestion-list"></div>
+    <div id="bestTransferSummary" class="transfer-suggestion-summary"></div>
+    <div class="modal-actions">
+      <button id="bestTransferApplyBtn" type="button" class="primary" disabled>Apply selected</button>
+    </div>
+  </div>
+</div>
+
+<div id="priceWatchModal" class="modal-overlay" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Price watch</h2>
+      <button id="priceWatchCloseBtn" type="button" title="Close">✕</button>
+    </div>
+    <div class="price-watch-columns">
+      <div>
+        <h3 class="price-watch-col-head price-watch-up">▲ Rising candidates</h3>
+        <div id="priceWatchRising" class="price-watch-list"></div>
+      </div>
+      <div>
+        <h3 class="price-watch-col-head price-watch-down">▼ Falling candidates</h3>
+        <div id="priceWatchFalling" class="price-watch-list"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="differentialsModal" class="modal-overlay" hidden>
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Differentials</h2>
+      <button id="differentialsCloseBtn" type="button" title="Close">✕</button>
+    </div>
+    <div id="differentialsList" class="price-watch-list"></div>
+  </div>
+</div>
+
+<div id="fixtureModal" class="modal-overlay" hidden>
+  <div class="modal modal-narrow">
+    <div class="modal-header">
+      <h2 id="fixtureModalTitle">Fixtures</h2>
+      <button id="fixtureCloseBtn" type="button" title="Close">✕</button>
+    </div>
+    <div id="fixtureModalMeta" class="fixture-modal-meta"></div>
+    <div id="fixtureList" class="fixture-list"></div>
+  </div>
+</div>
+
+<template id="cardTemplate">
+  <div class="card" draggable="true">
+    <div class="card-main">
+      <span class="card-name"></span>
+      <span class="card-meta"></span>
+      <span class="card-gws"></span>
+    </div>
+    <div class="card-controls">
+      <button class="cap-btn" data-role="captain" type="button" title="Captain">C</button>
+      <button class="cap-btn" data-role="vice" type="button" title="Vice-captain">V</button>
+      <button class="info-btn" data-role="info" type="button" title="Next 5 fixtures &amp; predicted points">i</button>
+      <button class="paid-btn" data-role="paid" type="button" title="Edit what you paid for this player - drives the budget check instead of today's live price">£</button>
+      <button class="add-btn" data-role="add" type="button" title="Add to squad">+</button>
+      <span class="selected-tick" title="Already in your squad"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13 L10 18 L19 7"/></svg></span>
+      <button class="swap-btn" data-role="swap" type="button" title="Sub into starting XI - then click 'Sub in' on the starting player to swap with"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10 L12 4 L17 10"/><path d="M7 14 L12 20 L17 14"/></svg></button>
+      <button class="swap-target-btn" type="button" title="Sub in here"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10 L12 4 L17 10"/><path d="M7 14 L12 20 L17 14"/></svg></button>
+      <button class="remove-btn" type="button" title="Remove from squad">✕</button>
+    </div>
+  </div>
+</template>
+
+<script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.2/Sortable.min.js"></script>
+<script src="app.js?v=50"></script>
+</body>
+</html>

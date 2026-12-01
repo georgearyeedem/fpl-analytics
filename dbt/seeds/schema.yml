@@ -1,0 +1,67 @@
+version: 2
+
+seeds:
+  - name: player_knowledge_overrides
+    description: >
+      Facts about players that FPL's own data gets wrong or hasn't caught up with yet,
+      supplied by the user and applied by rpt__player_projected_points (added 2026-09-23).
+
+      The line this file exists to hold: FACTS go in here, OPINIONS do not. "Le Fée is
+      Sunderland's first-choice penalty taker" is a fact the data lags on; "I'd rather own
+      Isak for Liverpool cover" is a judgement, and belongs in the real team, not here. The
+      AI team (team_label 'optimizer') is the model's test bed - its picks should come from
+      the model, and the model should get better information, not be overridden (see the
+      project's AI-team-purpose decision, 2026-09-23).
+
+      Every row is dated and optionally expires, and the weekly projection snapshot
+      (rpt__player_projection_history) records which overrides were in force, so it can
+      later be measured whether a given override actually made projections more accurate.
+
+      Supported fields so far - the set-piece duties, where manual knowledge had
+      already proved right twice (Tavernier, Le Fée):
+        penalties_order, corners_and_indirect_freekicks_order, direct_freekicks_order.
+      `value` is the order being asserted (1 = first choice). An override outranks FPL's
+      own entry at the same number (see effective_set_pieces), so "1" here beats a player
+      FPL also lists as 1.
+    config:
+      column_types:
+        player_id: integer
+        web_name: text
+        field: text
+        value: numeric
+        reason: text
+        added_on: date
+        expires_on: date
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id.
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim__players')
+                field: player_id
+      - name: web_name
+        description: For a human reading the file only - player_id is what's joined on.
+      - name: field
+        description: Which fact is being overridden.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - penalties_order
+                  - corners_and_indirect_freekicks_order
+                  - direct_freekicks_order
+      - name: value
+        tests:
+          - not_null
+      - name: reason
+        description: Why - what's known that the data doesn't show. Required, so every override can be judged later.
+        tests:
+          - not_null
+      - name: added_on
+        tests:
+          - not_null
+      - name: expires_on
+        description: Optional. From this date on, the override stops applying (empty = until removed).

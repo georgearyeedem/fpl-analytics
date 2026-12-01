@@ -1,0 +1,504 @@
+version: 2
+
+models:
+  - name: int_active_squad
+    description: >
+      Whichever draft squad currently has is_active = true in public.draft_squads (see
+      sources.yml's app_state source) - the single "your real squad" input the rest of this
+      mart reads. Not a report itself (rpt__ prefix), an intermediate model.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold_star).
+        tests:
+          - unique
+          - not_null
+      - name: is_starting
+        description: True if in the active squad's starting XI, false if on the bench.
+      - name: is_captain
+        description: True for the captain (should be exactly one true row, and that row should also have is_starting = true).
+      - name: is_vice_captain
+        description: True for the vice-captain (should be exactly one true row, distinct from is_captain, and that row should also have is_starting = true).
+      - name: bench_order
+        description: >
+          Bench substitution priority (1st/2nd/3rd sub). NULL for every starter and for the
+          reserve GK (only one keeper sub exists). Feeds
+          scripts/optimizer/substitution.py's auto-sub expected-points engine.
+
+  - name: rpt__player_projected_points
+    description: >
+      Per-player projected points for each of the next optimizer_planning_gws gameweeks
+      (default 3) individually, plus their total, feeding
+      scripts/optimizer/optimize_squad.py's squad/starting XI optimizer (Phase 8). A stable
+      interface, deliberately decoupled from the projection formula behind it (see inline
+      model comment) — the optimizer only reads next_{{ var('optimizer_planning_gws') }}_gws_total_points
+      (rendered per the current optimizer_planning_gws var — 3 as of 2026-08-19).
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold_star).
+        tests:
+          - unique
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_id
+        description: FK to dim__teams.team_id (gold_star).
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim__teams')
+                field: team_id
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: GKP/DEF/MID/FWD.
+      - name: price
+        description: Current price (£m).
+      - name: status
+        description: >
+          Player availability code (a/i/d/s/n) — kept alongside status_label since
+          scripts/optimizer/optimize_squad.py filters on this raw code (WHERE status = 'a'),
+          not the label.
+      - name: status_label
+        description: Human-readable form of status (a/i/d/s/n -> Available/Injured/Doubtful/Suspended/Not available) — reused from dim__players.
+      - name: chance_of_playing_this_round
+        description: >
+          From dim__players (FPL API) — 0-100 percentage, NULL if there's no doubt.
+          NOT "the upcoming gameweek" despite the name: pegged to FPL's own
+          current_event, which stays on the just-finished gameweek right up until the
+          NEXT gameweek's deadline passes (confirmed live 2026-08-28 against
+          bootstrap-static's events[].is_current) - so pre-deadline, this is stale/
+          moot information about a gameweek that's already been played, not a signal
+          about what's coming. chance_of_playing_next_round is the one that actually
+          describes next_gw. Only used as a last-resort fallback (COALESCE) when
+          next_round itself is null.
+      - name: chance_of_playing_next_round
+        description: >
+          From dim__players (FPL API) — 0-100 percentage, NULL if there's no doubt
+          (treated as 100% everywhere it's used). Despite the name, this is the one
+          that actually describes next_gw (this model's own next_gameweek CTE,
+          slvr__events.is_next) at any point in the deadline cycle - see
+          chance_of_playing_this_round's own description for why. Feeds
+          scripts/optimizer/substitution.py's auto-sub expected-points engine (added
+          2026-08-19) as the play-probability proxy for whether a starter blanks, and
+          is reused for next_gw_plus_1/next_gw_plus_2 too (no further-out signal
+          exists, so this is the best available for every horizon).
+      - name: recently_joined_club
+        description: >
+          From dim__players — true if this player joined their current club on/after
+          player_transfer_window_start_date (a fixed date, not a rolling day count from
+          today — see dbt_project.yml comment for why). Surfaced here as a caveat, and also
+          drives the club-strength adjustment in reliability_multiplier below.
+      - name: minutes
+        description: Minutes played last season (dim__players) — the sample size behind recency_signal's shrinkage and is_established below.
+      - name: is_established
+        description: >
+          True if minutes clears optimizer_reliable_minutes (default 900, ~10 full matches)
+          — the same threshold recency_signal's shrinkage uses. Not filtered on inside this
+          model (every player gets an honest projection here, established or not) — the
+          optimizer applies this filter itself to its candidate pool, since an unproven
+          player being a squad-selection risk is a separate concern from whether their
+          shrunk projection number looks reasonable.
+      - name: recency_signal
+        description: >
+          COALESCE(NULLIF(form, 0), points_per_game), shrunk toward the position's baseline
+          rate based on sample size (minutes played vs optimizer_reliable_minutes, default
+          900) — see inline model comment for why (caught live: a goalkeeper with 90
+          minutes/1 game had the highest points_per_game of any keeper). Live form once GW1
+          data exists and minutes accumulate; last season's shrunk per-game rate before that.
+      - name: is_penalty_taker
+        description: >
+          True if penalties_order = 1 (this player's club's primary penalty taker) — a durable
+          scoring route, moves reliability_multiplier up by optimizer_penalty_reliability_bonus
+          if true, down by the same amount if false.
+      - name: bonus_per_90
+        description: >
+          Last season's bonus points per 90 minutes played (same per-90 basis as
+          defensive_contribution_per_90).
+      - name: has_strong_bonus_record
+        description: >
+          True if bonus_per_90 clears optimizer_bonus_per_90_threshold — moves
+          reliability_multiplier up by optimizer_bonus_reliability_bonus if true, down by the
+          same amount if false.
+      - name: meets_defensive_contribution_threshold
+        description: >
+          True if defensive_contribution_per_90 clears the real, position-specific FPL 2026/27
+          defensive contribution threshold — DEF need 10+ combined CBIT
+          (optimizer_defcon_threshold_def), MID/FWD need 12+ CBIT+recoveries
+          (optimizer_defcon_threshold_mid_fwd) — moves reliability_multiplier up by
+          optimizer_defensive_reliability_bonus if true, down by the same amount if false.
+      - name: team_strength
+        description: (strength_overall_home + strength_overall_away) / 2 for this player's current club (dim__teams). Only used for recently_joined_club players' club-strength adjustment below.
+      - name: league_avg_strength
+        description: Average team_strength across every club — the baseline the club-strength adjustment compares against.
+      - name: reliability_multiplier
+        description: >
+          Centered on 1.0, not a one-way ratchet: each of the four reliability signals
+          (penalty duty, defensive contribution, bonus-points record, and — only for
+          recently_joined_club players — club-strength vs league average) nudges the
+          multiplier up or down — see inline model comment for the full reasoning, including
+          a real bug caught along the way (an earlier version only ever added, which could
+          only push projections upward). Multiplies the fixture-scaled, sample-size-shrunk
+          recency_signal for each gameweek below.
+      - name: next_gw_number
+        description: The actual gameweek number for "next_gw" — changes every week as gameweeks pass, which is why it's not baked into a column name.
+      - name: next_gw_points
+        description: Projected points for the next gameweek specifically — recency_signal * that gameweek's own fixture multiplier * reliability_multiplier. 0 for a blank gameweek (no fixture).
+      - name: next_gw_plus_1_number
+        description: The actual gameweek number one after next_gw_number.
+      - name: next_gw_plus_1_points
+        description: Same as next_gw_points, for the gameweek after next.
+      - name: next_gw_plus_2_number
+        description: The actual gameweek number two after next_gw_number.
+      - name: next_gw_plus_2_points
+        description: Same as next_gw_points, for two gameweeks after next.
+      - name: next_3_gws_total_points
+        description: >
+          Sum of next_gw_points + next_gw_plus_1_points + next_gw_plus_2_points. What the
+          squad optimizer actually maximizes — a starting heuristic, not a tuned prediction.
+          Column name reflects optimizer_planning_gws (3 as of 2026-08-19); deliberately not
+          a longer horizon (5+) since anything can change (injuries, rotation, form) over a
+          longer window, and a squad pick only needs to reason about the next few weeks.
+        tests:
+          - not_null
+
+  - name: rpt__my_squad_projected
+    description: >
+      Your actual 15-man squad (seeds/my_squad.csv) joined against
+      rpt__player_projected_points, so you can compare your real picks against what
+      scripts/optimizer/optimize_squad.py would choose without scanning all ~560 players.
+      Pre-GW1 bridge — see seeds/schema.yml for why this isn't sourced from the FPL API
+      directly.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold_star).
+        tests:
+          - unique
+          - not_null
+      - name: web_name
+        description: Player's short display name.
+      - name: team_name
+        description: Player's Premier League club.
+      - name: position_short
+        description: GKP/DEF/MID/FWD.
+      - name: price
+        description: Current price (£m).
+      - name: is_starting
+        description: From seeds/my_squad.csv — true if in your starting XI, false if on the bench.
+      - name: is_captain
+        description: From seeds/my_squad.csv — true for your captain.
+      - name: is_vice_captain
+        description: From seeds/my_squad.csv — true for your vice-captain.
+      - name: projected_points
+        description: rpt__player_projected_points' next_N_gws_total_points (N = optimizer_planning_gws, 3 as of 2026-08-19) — a multi-gameweek total, not a per-gameweek rate. Uncaptained/unbenched.
+      - name: effective_points
+        description: >
+          0 if benched. If starting: doubled if captain and status = 'a' (available); doubled
+          instead if vice-captain, available, and the captain isn't (real FPL rule — see
+          inline model comment for why status='a' is the best proxy this project has for
+          "will actually play"); otherwise projected_points as-is.
+      - name: squad_total_price
+        description: Sum of price across all 15 players (including bench) — repeated on every row via a window function, no separate summary query needed.
+      - name: squad_budget
+        description: The real FPL squad budget cap (fpl_squad_budget dbt var, £100.0m — see reference/fpl_rules/FPL_RULES.md), repeated on every row.
+      - name: squad_remaining_budget
+        description: squad_budget minus squad_total_price — how much of the real £100.0m cap is unspent by this squad.
+      - name: squad_total_effective_points
+        description: Sum of effective_points across all 15 players — your actual projected total over the same optimizer_planning_gws horizon. Compare directly against gold_marts.rpt__optimizer_squad_pick's equivalent total.
+
+  - name: rpt__my_optimizer_projected
+    description: >
+      Player-level view of the optimizer's most recent pick (gold_external.rpt__optimizer_squad_pick)
+      — the optimizer's-own-squad counterpart to rpt__my_squad_projected above, same column
+      names/shape so the two are directly comparable side by side. Built 2026-08-19. Unlike
+      rpt__optimizer_squad_pick (historized, one row set per gameweek ever run), this view always
+      shows only the latest gameweek's pick. Captain/vice-captain doubling is already applied by
+      scripts/optimizer/optimize_squad.py's write_to_db() — this view doesn't recompute it (unlike
+      rpt__my_squad_projected, which does, since seeds/my_squad.csv is unshaped raw input).
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold_star).
+        tests:
+          - unique
+          - not_null
+      - name: gameweek
+        description: The gameweek this pick is for — always the latest one the optimizer has run for.
+      - name: squad_total_effective_points
+        description: Sum of effective_points across all 15 players. Compare directly against rpt__my_squad_projected's equivalent column for a real squad-vs-optimizer comparison.
+
+  - name: rpt__player_projection_history
+    description: >
+      Every player's projection, captured each pipeline run - the history the model is
+      improved against (added 2026-09-23). Incremental: one row per player per day per
+      upcoming gameweek, and a same-day re-run replaces that day's rows rather than adding
+      to them. The prediction for gameweek N is the row with next_gw_number = N and the
+      latest captured_on (all such rows precede N's deadline by construction). model_config
+      holds the tunable settings in force and knowledge_overrides any user-supplied facts
+      applied to the player, so a back-test can attribute an accuracy change to its cause.
+    columns:
+      - name: captured_on
+        description: UTC date of the capture.
+        tests:
+          - not_null
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - not_null
+      - name: next_gw_number
+        description: The gameweek next_gw_points is a prediction FOR.
+        tests:
+          - not_null
+      - name: model_config
+        description: JSON of the settings (dbt vars) that shaped this projection.
+        tests:
+          - not_null
+      - name: knowledge_overrides
+        description: Overrides from seeds/player_knowledge_overrides.csv in force for this player, as field=value pairs; NULL if none.
+
+  - name: rpt__optimizer_predicted_vs_actual
+    description: >
+      One row per gameweek: what the optimizer predicted its own squad would score that
+      specific gameweek (gold_external.rpt__optimizer_squad_pick's effective_next_gw_points,
+      summed) vs what the 'optimizer' team_label account (AI_TEAM_ID) actually scored once
+      that gameweek was played (gold_star.fct__my_team_gameweek_picks). Correctly empty until
+      GW1 is played and AI_TEAM_ID is configured (.env) — added 2026-08-19, Phase 8's
+      second-account tracking.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+      - name: predicted_points
+        description: What the optimizer projected its squad's starting XI + captain would score this specific gameweek, at the time it made this pick.
+      - name: predicted_captain
+        description: web_name of the player the optimizer captained for this gameweek's pick.
+      - name: pick_actual_points
+        description: >
+          What the optimizer's OWN picked starting XI actually scored that gameweek, captain
+          doubled — the like-for-like partner to predicted_points (same 15 players on both
+          sides). No auto-substitutions and no vice-captain fallback, so it reads slightly
+          high against a real FPL score. Added 2026-09-22.
+      - name: pick_starters_played
+        description: How many of the picked XI actually got minutes — context for a low pick_actual_points.
+      - name: pick_points_difference
+        description: >
+          pick_actual_points - predicted_points. THE accuracy measure for the projection model.
+          points_difference below compares against the real account's score instead, which holds
+          a different squad (GW1-5: 100%, 20%, 27%, 27%, 13% overlap), so it measures squad
+          divergence more than projection error.
+      - name: actual_points_before_hits
+        description: What the 'optimizer' account's squad actually scored this gameweek, before subtracting any transfer_cost hit.
+      - name: transfer_cost
+        description: Points deducted this gameweek for transfers beyond the free allowance (-4 per extra transfer). The optimizer's prediction doesn't model transfer decisions or hits at all, so this is surfaced separately rather than folded into predicted_points.
+      - name: actual_points_after_hits
+        description: actual_points_before_hits - transfer_cost — the real net score, what should count toward a real end-of-season total.
+      - name: actual_captain
+        description: web_name of the player actually captained in the 'optimizer' account that gameweek (may differ from predicted_captain if a manual override was made).
+      - name: points_difference
+        description: actual_points_after_hits - predicted_points. Positive means the squad outperformed the projection that week; negative means it underperformed.
+
+  - name: rpt__my_squad_vs_optimizer_actual
+    description: >
+      One row per gameweek: your real squad's actual scored points (team_label = 'real') vs
+      the optimizer account's actual scored points (team_label = 'optimizer') — both real
+      results, once a gameweek is actually played. Distinct from
+      rpt__optimizer_predicted_vs_actual, which compares the optimizer against itself (its own
+      prediction vs. its own real result) — this is real vs. real, neither side a projection.
+      Built 2026-08-19, ahead of GW1 (2026-08-21) — correctly empty until then, same pattern as
+      every other pre-GW1 model in this project.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+      - name: real_points_before_hits
+        description: What your real squad actually scored this gameweek, before subtracting any transfer_cost hit.
+      - name: real_transfer_cost
+        description: Points deducted from your real squad this gameweek for transfers beyond the free allowance (-4 per extra transfer).
+      - name: real_points_after_hits
+        description: real_points_before_hits - real_transfer_cost — your real squad's actual net score.
+      - name: real_captain
+        description: web_name of the player you actually captained that gameweek.
+      - name: optimizer_points_before_hits
+        description: What the optimizer account actually scored this gameweek, before subtracting any transfer_cost hit.
+      - name: optimizer_transfer_cost
+        description: Points deducted from the optimizer account this gameweek for transfers beyond the free allowance.
+      - name: optimizer_points_after_hits
+        description: optimizer_points_before_hits - optimizer_transfer_cost — the optimizer account's actual net score.
+      - name: optimizer_captain
+        description: web_name of the player actually captained in the optimizer account that gameweek.
+      - name: optimizer_minus_real
+        description: optimizer_points_after_hits - real_points_after_hits. Positive means the optimizer's real squad outscored your real squad that week net of hits; negative means your squad did better.
+
+  - name: rpt__my_squad_predicted_vs_actual
+    description: >
+      Player-level: your actual squad's predicted points for a gameweek (from
+      snapshots/my_squad_projected_snapshot.sql — historized, since rpt__my_squad_projected
+      itself always shows only the *live* "next gameweek" prediction with no permanent
+      record) vs what each player actually scored once that gameweek was played
+      (fct__my_team_gameweek_picks, team_label = 'real'). Correctly has predictions with no
+      actuals until GW1 is played. Built 2026-08-19, ahead of GW1 (2026-08-21).
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+      - name: gameweek
+        description: FPL gameweek number.
+      - name: predicted_effective_points
+        description: What was predicted for this player that specific gameweek (captain-doubled, 0 if benched) — the last prediction recorded before that gameweek happened.
+      - name: actual_effective_points
+        description: What this player actually contributed that gameweek (player_gameweek_points * multiplier, from fct__my_team_gameweek_picks) — NULL until that gameweek is played.
+      - name: points_difference
+        description: actual_effective_points - predicted_effective_points. Positive means this player outperformed their projection; NULL until actuals exist.
+
+  - name: rpt__optimizer_squad_predicted_vs_actual
+    description: >
+      Player-level counterpart to rpt__optimizer_predicted_vs_actual (which is squad-level,
+      one row per gameweek). One row per player the 'optimizer' account (the AI team)
+      actually fielded in a gameweek (fct__my_team_gameweek_picks): the projection stored
+      for that player before the deadline (rpt__player_projection_history, latest capture
+      for the gameweek) vs what they scored, both weighted by the multiplier actually
+      fielded. Reworked 2026-11-09: it used to take predictions from the optimizer's
+      from-scratch squad pick, which shares few players with the account once transfers are
+      limited, so it mixed unowned players into the comparison. Projection history starts at
+      GW6; for GW1-5 rpt__optimizer_squad_pick fills in where the player overlaps (see
+      prediction_source). Built 2026-08-19.
+    columns:
+      - name: player_id
+        description: FK to dim__players.player_id (gold/star/).
+        tests:
+          - not_null
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+      - name: is_starting
+        description: True if the player was in the fielded XI (multiplier > 0).
+      - name: multiplier
+        description: Multiplier actually fielded - 0 bench, 1 starter, 2 captain, 3 triple captain.
+      - name: is_captain
+        description: True if the player was the fielded captain.
+      - name: predicted_points
+        description: The player's projected points for this gameweek (next_gw_points), before any multiplier. NULL if no stored projection covers the player.
+      - name: predicted_effective_points
+        description: predicted_points x multiplier - the prediction on the same basis as actual_effective_points.
+      - name: actual_effective_points
+        description: What this player actually contributed to the 'optimizer' account that gameweek (points x multiplier).
+      - name: points_difference
+        description: actual_effective_points - predicted_effective_points. Positive means this player outperformed their projection; NULL when there is no prediction.
+      - name: prediction_source
+        description: Where predicted_points came from - 'projection_history' (GW6 on), 'optimizer_squad_pick' (fallback for earlier gameweeks), or NULL if neither had the player.
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['projection_history', 'optimizer_squad_pick']
+
+  - name: rpt__my_transfer_suggestions
+    description: >
+      For each player in your actual squad (seeds/my_squad.csv via rpt__my_squad_projected),
+      the top 3 affordable same-position upgrades from the wider player pool — Phase 6's
+      "transfer planning" ask, built 2026-08-19. Not a MILP re-optimization like
+      scripts/optimizer/optimize_squad.py (that solves "best 15 from scratch") — this solves
+      "smallest useful change to the squad I already have". Empty for a squad player with no
+      affordable upgrade.
+    columns:
+      - name: out_player_id
+        description: FK to dim__players.player_id (gold/star/) — the squad player a suggestion is for.
+        tests:
+          - not_null
+      - name: out_price
+        description: Current price of the outgoing player.
+      - name: out_purchase_price
+        description: >
+          What this team paid for the outgoing player — the cost of their most recent transfer
+          in (slvr__my_team_transfers, exact), else their price at the team's started_event
+          gameweek (original squad), else their current price. Real purchase prices aren't
+          readable directly (FPL's /my-team/ endpoint is blocked for scripted access).
+        tests:
+          - not_null
+      - name: out_sell_price
+        description: >
+          FPL sell price of the outgoing player — out_purchase_price plus half of any rise,
+          rounded down to £0.1m, or out_price if it has fallen. This, plus bank, is the budget
+          for the incoming player.
+        tests:
+          - not_null
+      - name: out_projected_points
+        description: Outgoing player's next_3_gws_total_points (rpt__player_projected_points).
+      - name: position_short
+        description: GKP/DEF/MID/FWD — shared by out_player_id and in_player_id (only same-position swaps are suggested).
+      - name: in_player_id
+        description: FK to dim__players.player_id (gold/star/) — the suggested replacement.
+      - name: in_price
+        description: Current price of the incoming player.
+      - name: in_projected_points
+        description: Incoming player's next_3_gws_total_points (rpt__player_projected_points).
+      - name: points_improvement
+        description: in_projected_points - out_projected_points. Always positive — only upgrades are surfaced.
+      - name: price_difference
+        description: in_price - out_sell_price — what the move actually takes out of the bank (negative = money freed up). Can be positive as long as it fits within bank (see model comment for the budget rule).
+      - name: suggestion_rank
+        description: 1-3, ranked by points_improvement descending, within each out_player_id.
+        tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3]
+
+unit_tests:
+  - name: test_opt_squad_pva_latest_history_times_fielded_multiplier
+    description: >
+      The prediction is the latest stored projection for that gameweek, multiplied by the
+      multiplier actually fielded (captain x2, bench x0), so it sits on the same basis as
+      actual_effective_points.
+    model: rpt__optimizer_squad_predicted_vs_actual
+    given:
+      - input: ref('fct__my_team_gameweek_picks')
+        rows:
+          - {team_label: optimizer, gameweek: 10, player_id: 1, web_name: Cap, multiplier: 2, is_captain: true, player_gameweek_points: 8, points_contributed: 16}
+          - {team_label: optimizer, gameweek: 10, player_id: 2, web_name: Bench, multiplier: 0, is_captain: false, player_gameweek_points: 11, points_contributed: 0}
+      - input: ref('rpt__player_projection_history')
+        rows:
+          - {player_id: 1, next_gw_number: 10, captured_on: "2026-11-01", next_gw_points: 5.00}
+          - {player_id: 1, next_gw_number: 10, captured_on: "2026-11-06", next_gw_points: 7.50}
+          - {player_id: 2, next_gw_number: 10, captured_on: "2026-11-06", next_gw_points: 3.50}
+      - input: source('gold_external', 'rpt__optimizer_squad_pick')
+        rows: []
+    expect:
+      rows:
+        - {player_id: 1, gameweek: 10, is_starting: true, predicted_points: 7.50, predicted_effective_points: 15.00, actual_effective_points: 16, points_difference: 1.00, prediction_source: projection_history}
+        - {player_id: 2, gameweek: 10, is_starting: false, predicted_points: 3.50, predicted_effective_points: 0.00, actual_effective_points: 0, points_difference: 0.00, prediction_source: projection_history}
+
+  - name: test_opt_squad_pva_falls_back_to_squad_pick
+    description: >
+      With no stored projection (gameweeks before GW6), the optimizer's squad pick supplies
+      the prediction if it had the player; otherwise the prediction is NULL, not zero.
+    model: rpt__optimizer_squad_predicted_vs_actual
+    given:
+      - input: ref('fct__my_team_gameweek_picks')
+        rows:
+          - {team_label: optimizer, gameweek: 3, player_id: 1, web_name: Overlap, multiplier: 1, is_captain: false, player_gameweek_points: 6, points_contributed: 6}
+          - {team_label: optimizer, gameweek: 3, player_id: 2, web_name: NoPred, multiplier: 1, is_captain: false, player_gameweek_points: 2, points_contributed: 2}
+      - input: ref('rpt__player_projection_history')
+        rows: []
+      - input: source('gold_external', 'rpt__optimizer_squad_pick')
+        rows:
+          - {player_id: 1, gameweek: 3, next_gw_points: 4.00}
+    expect:
+      rows:
+        - {player_id: 1, predicted_points: 4.00, predicted_effective_points: 4.00, points_difference: 2.00, prediction_source: optimizer_squad_pick}
+        - {player_id: 2, predicted_points: null, predicted_effective_points: null, points_difference: null, prediction_source: null}
+
+  - name: test_opt_squad_pva_only_fielded_optimizer_players
+    description: >
+      Only players the optimizer account fielded appear - not players the optimizer's
+      from-scratch pick holds but the account never owned, and not the human team's picks.
+    model: rpt__optimizer_squad_predicted_vs_actual
+    given:
+      - input: ref('fct__my_team_gameweek_picks')
+        rows:
+          - {team_label: optimizer, gameweek: 10, player_id: 1, web_name: Owned, multiplier: 1, is_captain: false, player_gameweek_points: 6, points_contributed: 6}
+          - {team_label: real, gameweek: 10, player_id: 3, web_name: HumanOnly, multiplier: 1, is_captain: false, player_gameweek_points: 9, points_contributed: 9}
+      - input: ref('rpt__player_projection_history')
+        rows:
+          - {player_id: 1, next_gw_number: 10, captured_on: "2026-11-06", next_gw_points: 5.00}
+      - input: source('gold_external', 'rpt__optimizer_squad_pick')
+        rows:
+          - {player_id: 1, gameweek: 10, next_gw_points: 9.00}
+          - {player_id: 2, gameweek: 10, next_gw_points: 7.00}
+    expect:
+      rows:
+        - {player_id: 1, predicted_points: 5.00, prediction_source: projection_history}

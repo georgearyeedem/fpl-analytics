@@ -1,0 +1,380 @@
+
+# Name your project! Project names should contain only lowercase characters
+# and underscores. A good package name should reflect your organization's
+# name or the intended use of these models
+name: 'fpl_analytics'
+version: '1.0.0'
+
+# This setting configures which "profile" dbt uses for this project.
+profile: 'fpl_analytics'
+
+# These configurations specify where dbt should look for different types of files.
+# The `model-paths` config, for example, states that models in this project can be
+# found in the "models/" directory. You probably won't need to change these!
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:         # directories to be removed by `dbt clean`
+  - "target"
+  - "dbt_packages"
+
+
+# Configuring models
+# Full documentation: https://docs.getdbt.com/docs/configuring-models
+#
+# Medallion layout:
+#   bronze/  raw.* JSONB responses flattened into typed rows, no business logic
+#   silver/  cleaned, deduplicated, conformed — still one concept per model
+#   gold/    gold/star/   — every dim__*.sql / fct__*.sql (tables) lives here, full stop -
+#                           even a dim/fact only one mart actually reads (e.g. dim__my_team,
+#                           fct__my_team_gameweek_picks) belongs in gold/star/, not inside that
+#                           mart's own folder (moved there 2026-08-19 - they originally lived
+#                           in gold/marts/my_team_mart/, which conflated "shared vs mart-local"
+#                           with "where it's stored", schema-wise (gold.rpt__* vs gold.dim_*)
+#                           it made no distinction at all).
+#            gold/marts/<mart_name>/  — one subfolder per business line, each holding only that
+#                           mart's own rpt__*.sql decision-support views (materialized='view'
+#                           override per-model — queryable directly, no dbt compile needed).
+#                           Nothing else belongs here - if it's not an rpt__ analysis output,
+#                           it's a dim/fact and goes in gold/star/ instead.
+# Tunable thresholds for gold/marts/player_mart's rpt__*.sql decision-support views.
+# Override per-run rather than editing SQL, e.g.:
+#   dbt build --select rpt__best_differentials --vars '{differential_max_ownership: 5}'
+# Defaults match the values these views originally shipped with (hardcoded before this was
+# added), so an unqualified `dbt build` behaves identically to before.
+vars:
+  # Team labels for dim__my_team/fct__my_team_gameweek_picks/rpt__my_current_squad (2026-08-19,
+  # Phase 8 second-account tracking) - real_team_id (your actual FPL squad) and ai_team_id (a
+  # second FPL entry mirroring the squad optimizer's picks each gameweek) come from FPL_TEAM_ID/
+  # AI_TEAM_ID (.env, gitignored - same personal-config pattern as profiles.yml's env_var()
+  # calls), not hardcoded here, so team IDs never land in git. NULLIF guards the cast when
+  # AI_TEAM_ID is unset (env_var returns '', which ::INT would error on).
+  real_team_id: "{{ env_var('FPL_TEAM_ID', '') }}"
+  ai_team_id: "{{ env_var('AI_TEAM_ID', '') }}"
+  # rpt__best_differentials: upper bound on selected_by_percent, lower bound on form.
+  differential_max_ownership: 10
+  differential_min_form: 0
+  # rpt__transfer_targets: optional price ceiling (£m). Default of 100 is above any real
+  # player price, so it's a no-op filter unless overridden — query still works ad hoc via
+  # WHERE too, this just makes a standing budget cap configurable without editing SQL.
+  transfer_max_price: 100
+  # rpt__captaincy_comparison: recency_signal's weight in captaincy_score (2x fixture-ease's
+  # implicit 1x weight); the defensive-contribution threshold (real FPL rule, only change
+  # this if FPL itself changes the threshold) and the point value of the penalty/defensive
+  # bonuses (sized to match real in-game points, same caveat).
+  captaincy_recency_weight: 2
+  captaincy_defensive_contribution_threshold: 12
+  captaincy_penalty_bonus: 2
+  captaincy_defensive_bonus: 2
+  # dim__players.recently_joined_club: which players are flagged as "last season's stats may
+  # reflect a different club" - see dim__players.sql inline comment. Originally a rolling
+  # "joined within N days of today" window (400, then 90 after a real bug - see git history),
+  # but a rolling window was itself wrong: caught 2026-08-19 when the user pointed out the
+  # transfer market stays open well past the point a 90-day-old summer transfer would silently
+  # fall out of the window, even though that player's last-season stats still reflect their old
+  # club for the entire time. What actually matters isn't "how many days ago", it's "did this
+  # join happen after last season's stats were locked in" - a fixed point in time, not a
+  # rolling one. player_transfer_window_start_date fixes that: anything joined on/after this
+  # date reflects a squad the player's last-season stats don't, however much time has since
+  # passed. Set to the start of the 2026 summer close season (after the 2025/26 season
+  # finished, before 2026/27 transfer activity began).
+  player_transfer_window_start_date: '2026-06-01'
+  # rpt__player_projected_points (optimizer_mart, Phase 8): individual per-gameweek
+  # projections for the next optimizer_planning_gws gameweeks (default 3, deliberately NOT
+  # 5+ - anything can change (injuries, rotation, form) over a longer horizon, and a squad
+  # pick only needs to reason about the next few weeks at a time, not a season-long average).
+  # Changed 2026-08-19 from a single blended average across the window to N separate
+  # per-gameweek columns plus their total - a blended average hid genuinely different weeks
+  # (e.g. an easy fixture followed by a hard one averaging out to "medium") behind one number.
+  # fixture_difficulty_swing controls how much a 1-point swing in a single gameweek's
+  # difficulty (1=easiest..5=hardest, 3=neutral) scales that gameweek's points up/down (0.2 =
+  # +/-20% per point of difficulty away from neutral).
+  optimizer_planning_gws: 3
+  optimizer_fixture_difficulty_swing: 0.2
+  # rpt__player_projected_points club-strength adjustment (added 2026-08-19, checked
+  # against real strength data before sizing): a player who performed well
+  # at a weaker club and has recently_joined_club a stronger one is plausibly likely to do
+  # *better*, not just "unknown" - the opposite direction from a flag-only treatment. Only
+  # applies to recently_joined_club players (see dim__players) - for everyone else this term
+  # is neutral (0), since their points_per_game already reflects their current club's context
+  # and needs no adjustment. Uses dim__teams' own strength_overall_home/away (already landed,
+  # real FPL data, range checked as 2-5 league-wide, avg ~3.0) averaged into one team_strength
+  # figure, compared against the league average - optimizer_club_strength_weight (0.05) sizes
+  # a 1-point strength delta from league average to a 5% swing, roughly matching the other
+  # reliability signals' magnitude. Deliberately does NOT know which club the player came
+  # from (that data isn't available) - this only compares the new
+  # club's strength against the league average, not against the specific club left behind, so
+  # it's a real but imperfect proxy for "moved to a better/worse environment."
+  optimizer_club_strength_weight: 0.05
+  # rpt__player_projected_points reliability multipliers (added 2026-08-19, after comparing
+  # against external FPL prediction tools - see git history for the investigation): small
+  # multiplicative nudges on top of the fixture adjustment, NOT flat points added on top of
+  # recency_signal. points_per_game/form already ARE the empirical outcome of a player's
+  # historical penalty-taking, bonus-earning, and defensive actions during the games they
+  # played - adding those back as separate flat point bonuses double-counts the same points
+  # (caught live: an early version of this pushed B.Fernandes to 9.57 projected points/gw,
+  # well above any real estimate, purely from double-counting his own already-reflected
+  # penalty/bonus history). Framing these as small "how reliable/durable is this signal"
+  # multipliers instead avoids that: each condition nudges the total by a few percent rather
+  # than adding whole extra points that are already baked into the base rate.
+  #   - optimizer_penalty_reliability_bonus: penalty duty is a durable, hard-to-regress scoring
+  #     route.
+  #   - optimizer_defensive_reliability_bonus: clearing the real FPL 2026/27 defensive
+  #     contribution threshold (flat +2pts/match rule - see project_fpl_analytics_scoring_rules
+  #     memory) is a second scoring avenue independent of goal involvement. Position-specific
+  #     per the real rule - DEF need 10+ combined CBIT, MID/FWD need 12+ CBIT+recoveries.
+  #     Deliberately NOT opponent-adjusted (e.g. "a weaker team defends more") - considered,
+  #     but not modeled confidently with what's in this project's data today.
+  #   - optimizer_bonus_reliability_bonus: awarded if bonus_per_90 (last season, same per-90
+  #     basis as defensive_contribution_per_90) clears optimizer_bonus_per_90_threshold - a
+  #     track record of consistently picking up match bonus points.
+  optimizer_penalty_reliability_bonus: 0.05
+  optimizer_defensive_reliability_bonus: 0.05
+  optimizer_bonus_reliability_bonus: 0.05
+  optimizer_bonus_per_90_threshold: 0.5
+  # Set-piece duty leg (added 2026-09-07): corner/indirect-freekick or direct-freekick order
+  # = 1 is a durable extra chance-creation route, same class of signal as penalty duty -
+  # symmetric +/- like every other reliability leg here (see the model's own comment on why
+  # multiplicative and centered on 1.0, not additive flat points).
+  optimizer_setpiece_reliability_bonus: 0.05
+  # Underlying-threat leg (added 2026-09-07): expected_goal_involvements (xG+xA) per 90 is an
+  # earned-chance rate, independent of whether those chances actually went in - a genuinely
+  # different signal from bonus_per_90/defensive_contribution (both outcome-based). Prefers
+  # this-season per-gameweek data (fct__player_gameweek_performance, landed once real
+  # gameweeks exist) over last season's season-level rate, same current-over-career
+  # preference as the rest of this model.
+  #
+  # Per position since 2026-09-22 (was one flat 0.4 for everyone). The original comment here
+  # said a flat bar was a first cut "until there's evidence a single flat bar under- or
+  # over-credits a particular position" - and the evidence arrived: measured across
+  # established players with 270+ minutes, xGI per 90 runs median/75th-percentile 0.12/0.19
+  # for DEF, 0.28/0.38 for MID and 0.46/0.66 for FWD. So 0.4 was a bar almost no defender
+  # could clear - Calafiori's 1.29 xGI (0.28 per 90), exceptional for a defender, still
+  # scored as "no threat" and cost him -5% - while it let average forwards through. Each
+  # threshold now sits at its own position's 75th percentile: "genuinely creates chances FOR
+  # A PLAYER IN THIS ROLE". Goalkeepers get no xGI leg at all (median 0.00 - it would be a
+  # constant -5% for every keeper, meaning nothing).
+  optimizer_xgi_reliability_bonus: 0.05
+  optimizer_xgi_per_90_threshold:
+    DEF: 0.19
+    MID: 0.38
+    FWD: 0.66
+  # Clean-sheet leg (added 2026-09-22).
+  # The model had no notion of how good a GKP/DEF's own team is at defending: fixture
+  # difficulty covers the opponent, never the team itself. FPL's own strength_defence_home/
+  # away fields would have been the obvious source but are 0 for every team this season -
+  # checked against the live API, not just our copy - so team defence is measured directly
+  # instead: expected goals conceded (xGC) per match, from fct__player_gameweek_performance,
+  # steadier over a handful of games than actual goals conceded. First measurement (GW1-5):
+  # Arsenal best at 0.81 xGC/match, Crystal Palace worst at 1.89, league average ~1.52.
+  #
+  # optimizer_clean_sheet_prior_matches: xGC is shrunk toward the league average as if every
+  # team had also played this many average matches, so five games don't read as gospel -
+  # Everton's 0.60 actual goals conceded against 1.39 xGC is exactly the kind of run that
+  # shouldn't be trusted whole.
+  # optimizer_clean_sheet_weight: sizes the leg - the fraction by which a team's shrunk xGC
+  # beats the league average, times this, is added to a GKP/DEF's reliability multiplier.
+  # 0.5 gives Arsenal about +12% and Crystal Palace about -6% at GW5: clean sheets are 4 of a
+  # defender's points, and clean-sheet chances run from roughly 1 in 6 to nearly 1 in 2
+  # across teams, so a double-digit swing is proportionate rather than generous.
+  optimizer_clean_sheet_prior_matches: 5
+  optimizer_clean_sheet_weight: 0.5
+  # rpt__player_projected_points sample-size shrinkage (added 2026-08-19, caught with real
+  # data - a goalkeeper with 90 minutes/1 game had the highest points_per_game of any
+  # keeper). Minutes needed before a player's own rate is fully trusted - below this,
+  # recency_signal blends toward their position's baseline rate (see model's inline
+  # comment). 900 = ~10 full 90-minute matches, a reasonable "this isn't just one good game"
+  # bar without being so high it distrusts every squad-rotation player.
+  optimizer_reliable_minutes: 900
+  # Second, independent leg of the same shrinkage check (added 2026-08-21, caught live):
+  # minutes alone can't distinguish a nailed-on starter from a squad-rotation player who
+  # cleared optimizer_reliable_minutes mostly through late-sub cameos - Isidor cleared 900
+  # minutes on just 11 starts (Sunderland's actual first-choice striker, Brobbey, had 22) and
+  # his smaller, start-light sample's higher points-per-90 rate was being fully trusted as a
+  # result. 15 = roughly the bulk of a season's worth of starts, high enough to separate
+  # "usually starts" from "plays a lot of minutes off the bench" without being so strict it
+  # distrusts everyone before a season is mostly over.
+  optimizer_reliable_starts: 15
+  # How many gameweeks of real form data to wait for before trusting FPL's own `form` field
+  # at full weight over the multi-season blend/points_per_game (added 2026-08-24, caught
+  # live - GW2 predictions came out low: with only 1 gameweek played, `form` IS that
+  # single game's score, and several genuinely elite players who blanked in GW1 crashed to
+  # near the bottom of the pool on that noise alone). 5 - by then `form` has matured into a
+  # real multi-game rolling average, roughly matching FPL's own 30-day form window once a
+  # season is a few weeks in.
+  optimizer_form_trust_gameweeks: 5
+  # Ceiling on form's share of the rate (added 2026-09-23 - form used to take the whole rate
+  # from GW5). The rest is the xG-adjusted season rate shrunk toward past seasons. Back-tested
+  # over GW3-5 against the next week's points (567 player-weeks): pure form was the least
+  # accurate option (mean absolute error 2.77); 0% and 15% form both gave ~2.56, and 15% keeps
+  # the rate responsive to a change of role. See rpt__player_projected_points' season_progress.
+  optimizer_form_max_weight: 0.15
+  # How many games at the past-seasons rate this season's xG-adjusted rate is shrunk against
+  # (macros/shrunk_season_rate.sql). 3 was the best of 3/5/8 in the same back-test.
+  optimizer_season_prior_games: 3
+  # Third leg of the same trust check (added 2026-08-21): FPL's price
+  # is itself a signal this project already has - a player priced below a team-mate at the
+  # same club and position is the market's own read that they're less nailed-on, independent
+  # of minutes/starts (confirmed live: Brobbey £6.0m vs Isidor £5.5m, same club and position -
+  # Isidor still edged Brobbey out in the optimizer's pick even after the starts-based
+  # correction alone). Caps trust_weight for anyone who isn't the single most expensive
+  # player at their own position for their own club, even if their own minutes/starts would
+  # otherwise justify full trust. 0.6, not 0 or a token nudge - genuine rotation/co-starter
+  # situations exist (two similarly-priced, similarly-used players), and a flat elimination
+  # would wrongly zero those out; this still lets a clearly superior rate win out, just not on
+  # an untempered footing.
+  optimizer_non_top_priced_trust_cap: 0.6
+  # Fourth leg of trust_weight (added 2026-08-21, caught live): this-season minutes/starts
+  # can't tell a proven performer apart from a player having one hot PARTIAL debut season
+  # with zero track record before it. Confirmed: Cherki (1772 career minutes, ~half a
+  # season) was fully trusted over Semenyo (8751 career minutes across 4 seasons, more total
+  # points and a higher points_per_game last season) purely because Cherki's smaller sample
+  # happened to convert to a hotter per-90 rate.
+  #
+  # Originally a *count of past seasons* (>= 2) instead of summed minutes - caught as wrong
+  # the same day, live: Wirtz and E.Le Fée are each marquee summer signings from abroad who
+  # played almost a FULL season for their new club (2374 and 2930 minutes) but only have ONE
+  # recorded season in this data (FPL's history_past only covers Premier League seasons, so
+  # a proven foreign career is invisible to a season-row count) - both got wrongly capped
+  # exactly like Cherki, despite having played roughly double his minutes.
+  #
+  # Lowered 2200 -> 1800 (2026-10-16): a MINUTES bar under-credits a
+  # season-long regular who is frequently substituted. Confirmed: Brobbey (1920 career minutes
+  # across 31 Premier League appearances last season - a nailed starter who's often subbed,
+  # ~62 min/app) and Barry (1898) were both read as unestablished at 2200 despite a full
+  # season's worth of games. Every other player in the 1800-2200 band is held at the 0.6
+  # optimizer_non_top_priced_trust_cap anyway (rotation / non-top-priced), so lowering the bar
+  # does NOT over-trust them - it only promotes the genuine single-season regulars the cap
+  # doesn't already restrain. 1800 (~20 full matches) still sits ABOVE Cherki's 1772
+  # "half-season breakout", so the original Cherki/Semenyo guard above still holds.
+  optimizer_reliable_career_minutes: 1800
+  # Career GAMES bar (added 2026-10-16), a parallel establishment signal to career minutes above:
+  # total minutes under-count a season-long regular who is frequently substituted, so a proven
+  # ever-present reads as unestablished on minutes alone. Confirmed: Cherki made 33 prior-season
+  # appearances (a near-ever-present) but only 19 FPL starts / 1772 minutes, so the minutes bar
+  # alone kept distrusting him. 30 = roughly a full season's worth of appearances (incl. sub
+  # cameos). Counted from FPL career starts; FPL's history_past does not record sub appearances.
+  optimizer_reliable_career_appearances: 30
+  # team_position_dominant_teammate thresholds (added 2026-08-28, caught live: Sessegnon - an
+  # established veteran, not recently_joined_club - still projected above Robinson, Fulham's
+  # actual GW1 starter and captain at the same club/position, purely off Sessegnon's own
+  # career_leg). Two-sided so early-season noise (a near-tie, e.g. 81 vs 78 minutes) can't flip
+  # this: a rival must clear the STARTER floor (they're clearly playing) AND this player must
+  # be below the BACKUP ceiling (they clearly aren't) before career_leg's auto-1.0 shortcut is
+  # denied - see player_trust's own comment for the full reasoning and worked example.
+  optimizer_dominant_teammate_starter_floor: 0.7
+  optimizer_dominant_teammate_backup_ceiling: 0.4
+  # rpt__player_projected_points top-end damping (added 2026-09-22, after the GW1-5 review —
+  # see macros/damp_projection.sql for the measurement and the reasoning). Projections are
+  # accurate in the 3-6 band (97% of predicted) but optimistic above it (82% at 6-10, 73% at
+  # 10+), and the optimizer is most exposed since it picks the biggest numbers. Keeps the part
+  # below the threshold as-is and shrinks the excess above it. Raise toward 1.0 to damp less.
+  # 0.75 chosen by back-test, not by fitting the band table: applied to the real squad's own
+  # historized GW1-5 predictions it lands at 101% of actual (undamped: 89%). Mean absolute
+  # error barely moves across the whole range (3.20 at 0.60 to 3.40 at 1.00), so calibration
+  # is what picks the value, not error.
+  # SMALL SAMPLE: 5 gameweeks, 55 player-gameweeks, only 5 of them in the 10+ band — recheck
+  # before trusting these two numbers.
+  optimizer_projection_damp_threshold: 3.0
+  optimizer_projection_damp_factor: 0.75
+  # rpt__player_projected_points recent_starts leg (added 2026-09-16, caught live: Konsa - joined
+  # Arsenal, missed GW1-2, then started GW3 and GW4, still capped at trust_weight 0.6). A
+  # recently_joined_club player with a proven career who started each of their own last N
+  # gameweeks gets full trust. 2, not 3: GW2-4 includes Konsa's GW2 11-minute cameo, so 3
+  # would still leave him capped after two straight full starts.
+  optimizer_recent_starts_gameweeks: 2
+  # Second recent-starts path (added 2026-11-23, Belloumi): a player who is NOT recently_joined_club,
+  # started each of his last optimizer_recent_starts_gameweeks gameweeks and has at least this
+  # season_leg gets full trust, lifting the price-rank cap even with no PL career (promoted clubs).
+  # Validated by scripts/analysis/trust_replay.py (rule C). Must stay above
+  # optimizer_dominant_teammate_backup_ceiling (0.4).
+  optimizer_recent_starts_min_season_leg: 0.6
+  # That second path skips gameweeks missed through injury (0 minutes while FPL flagged him -
+  # see recent_starts.excused), up to this many, so a long-term absentee isn't lifted off old starts.
+  optimizer_recent_starts_max_excused: 2
+  # The flag window for an excused gameweek opens this many days before its deadline and closes
+  # at the next deadline (FPL often flags a player only after the game he missed).
+  optimizer_injury_absence_days_before: 3
+  # rpt__price_change_watch's rising/falling threshold (added 2026-08-28, fixed the same
+  # day - see that model's own comment on why net_transfers_event replaced the old
+  # ownership_change-gated rule). Picked from the actual distribution of |net_transfers_event|
+  # across all players as of 2026-08-28: p90 ~49.5k, p95 ~104.7k, p99 ~248.5k, max ~426k -
+  # comfortably above ordinary churn, catches genuine standouts (~23 rising + ~18 falling at
+  # this value) without flooding the list.
+  price_watch_net_transfers_threshold: 75000
+  # rpt__price_change_watch (added 2026-09-08): FPL's own price_change_likelihood is now the
+  # PRIMARY watch signal, ahead of the net_transfers_event heuristic above - it's FPL's own
+  # calibrated confidence signal, computed from their full transfer-market view, not just what's
+  # derivable from these periodic public snapshots. SIGNED -5..+5 (confirmed live, NOT a 1-3
+  # tier as first assumed - see rpt__price_change_watch's own comment on the bug that caught),
+  # sign = direction, magnitude = confidence. 2 (i.e. |likelihood| >= 2) comfortably excludes
+  # the large near-zero midpoint cluster (observed live: -1/0/1 together were the single
+  # biggest bucket - normal noise, not a real signal) while still catching real candidates
+  # (Wissa=1/12.3% - correctly excluded at this threshold; Saka=2/26.2%, Haaland=3/75.8% -
+  # correctly included). net_transfers_event stays as the fallback for the rare case
+  # price_change_likelihood is null.
+  price_watch_fpl_likelihood_threshold: 2
+  # Pre-GW1 (or any player with 0 minutes this season) fallback recency signal, added
+  # 2026-08-21: previously this was just dim__players.points_per_game - FPL's own points/game
+  # for whichever season is "last completed" at the time, i.e. exactly one season of history.
+  # Blending the last 3 seasons (points-per-90, weighted toward the most recent) instead is
+  # more robust for a player coming off an injury-shortened or otherwise unusually short
+  # season, where that one season alone would be misleading. Weights need not sum to 1 - the
+  # model normalizes by whichever ranks actually exist, so a player with only 1-2 past
+  # seasons on record isn't unfairly diluted toward 0 just for lacking older history.
+  optimizer_season_blend_weight_1: 0.6
+  optimizer_season_blend_weight_2: 0.25
+  optimizer_season_blend_weight_3: 0.15
+  optimizer_defcon_threshold_def: 10
+  optimizer_defcon_threshold_mid_fwd: 12
+  # Real FPL squad budget cap (game_config.rules.squad_total_spend: 1000, divided by
+  # ui_currency_multiplier: 10 - see reference/fpl_rules/FPL_RULES.md). Used by
+  # rpt__my_squad_projected to compute remaining budget - NOT what
+  # scripts/optimizer/optimize_squad.py's own --budget arg is (that varies per run and is
+  # stored directly in gold_marts.rpt__optimizer_squad_pick's budget column instead).
+  fpl_squad_budget: 100.0
+  # Real FPL free-transfer bank cap (game_config.rules.transfers - see
+  # reference/fpl_rules/FPL_RULES.md and [[project-fpl-analytics-scoring-rules]] memory: "1
+  # free transfer/week rolling up to 5 banked"). Used by rpt__my_free_transfers to cap how many
+  # unused free transfers can roll over gameweek to gameweek.
+  fpl_max_banked_free_transfers: 5
+
+seeds:
+  fpl_analytics:
+    # Seeds need the "daily" tag too (added 2026-09-23, with the project's first seed,
+    # player_knowledge_overrides): the Airflow DAG builds `--select tag:daily`, and the
+    # models-level tag below doesn't reach seeds - so an edited overrides file would never
+    # reload there, and the projections would silently keep applying the old version.
+    +tags: ["daily"]
+
+models:
+  fpl_analytics:
+    # Persists schema.yml descriptions as real Postgres COMMENT ON TABLE/COLUMN, so they show
+    # up directly in DBeaver/psql/any DB tool — not just in dbt's own `dbt docs serve` catalog.
+    +persist_docs:
+      relation: true
+      columns: true
+    # "daily" tags every model in the project, so the Airflow DAG's dbt task (and any other
+    # caller) can run `dbt build --select tag:daily` as an explicit, documented selector rather
+    # than a bare `dbt build` — same set of models today, but gives a single place to exclude a
+    # model from the daily run later (e.g. something expensive/one-off) without touching the DAG.
+    +tags: ["daily"]
+    bronze:
+      +materialized: view
+      +schema: bronze
+    silver:
+      +materialized: view
+      +schema: silver
+    gold:
+      +materialized: table
+      # gold/star (dim__*/fct__*) and gold/marts/<mart> (rpt__* reports) land in their own
+      # Postgres schemas - gold_star and gold_marts - rather than a single flat "gold" schema,
+      # so the star/marts split is visible in the DB itself, not just the dbt folder layout.
+      star:
+        +schema: gold_star
+      marts:
+        +schema: gold_marts

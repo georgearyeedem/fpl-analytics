@@ -1,0 +1,294 @@
+version: 2
+
+models:
+  - name: slvr__players
+    description: >
+      Cleaned, conformed player entity: price converted from tenths-of-a-million to £m,
+      players with status = 'u' (unavailable / left the league) filtered out.
+    columns:
+      - name: player_id
+        description: FPL player ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_id
+        description: FK to slvr__teams.team_id.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('slvr__teams')
+                field: team_id
+      - name: status
+        description: >
+          Player availability: a=available, i=injured, d=doubtful, s=suspended,
+          n=not available (e.g. a loanee ineligible to face his parent club).
+          u (unavailable/left the league) is filtered out of this model entirely.
+        tests:
+          - accepted_values:
+              # 'u' (unavailable) is filtered out upstream — should never appear here
+              arguments:
+                values: ["a", "i", "d", "s", "n"]
+      - name: defensive_contribution
+        description: >
+          Season-cumulative count of defensive actions counted toward the FPL 2026/27 defensive
+          contribution points mechanic — see brnz__players for detail. NOT meaningful pre-GW1:
+          carries over last season's final total, same as total_points/minutes.
+      - name: penalties_order
+        description: >
+          1 = primary penalty taker for their club; null = not on penalty duty. Live
+          current-season squad-role info, not a season-cumulative stat.
+
+  - name: slvr__teams
+    description: Conformed team entity — passthrough of brnz__teams.
+    columns:
+      - name: team_id
+        description: FPL team ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: slvr__events
+    description: Conformed gameweek entity — passthrough of brnz__events with event_id renamed to gameweek.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number (1-38).
+        tests:
+          - unique
+          - not_null
+
+  - name: slvr__fixtures
+    description: >
+      Conformed fixture entity, with a derived fixture_status (upcoming/in_play/finished/postponed).
+    columns:
+      - name: fixture_id
+        description: FPL fixture ID.
+        tests:
+          - unique
+          - not_null
+      - name: team_h_id
+        description: FK to slvr__teams.team_id — the home team.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('slvr__teams')
+                field: team_id
+      - name: team_a_id
+        description: FK to slvr__teams.team_id — the away team.
+        tests:
+          - relationships:
+              arguments:
+                to: ref('slvr__teams')
+                field: team_id
+      - name: fixture_status
+        description: Derived lifecycle state of the fixture.
+        tests:
+          - accepted_values:
+              arguments:
+                values: ["upcoming", "in_play", "finished", "postponed"]
+
+  - name: slvr__positions
+    description: Conformed position entity — passthrough of brnz__positions.
+    columns:
+      - name: element_type_id
+        description: FPL position ID (1=GKP, 2=DEF, 3=MID, 4=FWD).
+        tests:
+          - unique
+          - not_null
+
+  - name: slvr__player_gameweek_history
+    description: >
+      Conformed per-gameweek player performance entity, with value renamed to price (£m).
+      Correctly empty until GW1 is played.
+    columns:
+      - name: player_id
+        description: FK to slvr__players.player_id.
+        tests:
+          - not_null
+      - name: gameweek
+        description: FPL gameweek number this row's stats were recorded in.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "player_id || '-' || gameweek"
+
+  - name: slvr__player_price_history
+    description: >
+      One row per player per ingestion snapshot, diffed fetch-to-fetch against the player's own
+      previous snapshot (price_change, ownership_change, days_since_last_fetch).
+    columns:
+      - name: player_id
+        description: FK to slvr__players.player_id.
+        tests:
+          - not_null
+      - name: fetched_at
+        description: Timestamp this snapshot's bootstrap-static fetch was landed at.
+        tests:
+          - not_null
+      - name: prev_fetched_at
+        description: >
+          fetched_at of this player's immediately-preceding snapshot; null on a player's
+          first-ever snapshot (nothing to diff against yet).
+      - name: days_since_last_fetch
+        description: >
+          Gap in days between fetched_at and prev_fetched_at. Large gaps mean price/
+          ownership_change span more time than a single day — check before reading a big
+          change as "happened yesterday." Null on a player's first-ever snapshot.
+      - name: price
+        description: Price (£m) as of this snapshot.
+      - name: prev_price
+        description: price as of this player's immediately-preceding snapshot; null on a player's first-ever snapshot.
+      - name: price_change
+        description: price minus prev_price. Null on a player's first-ever snapshot.
+      - name: price_change_direction
+        description: >
+          rise/fall/none compared to this player's immediately-preceding snapshot; null on a
+          player's first-ever snapshot (no prior row to diff against).
+        tests:
+          - accepted_values:
+              # null on a player's first-ever snapshot (no prior row to diff against)
+              arguments:
+                values: ["rise", "fall", "none"]
+              config:
+                where: "prev_price is not null"
+      - name: selected_by_percent
+        description: Percentage of FPL squads owning this player as of this snapshot.
+      - name: prev_selected_by_percent
+        description: >
+          selected_by_percent as of this player's immediately-preceding snapshot; null on a
+          player's first-ever snapshot.
+      - name: ownership_change
+        description: >
+          selected_by_percent minus prev_selected_by_percent. Null on a player's first-ever
+          snapshot.
+      - name: transfers_in_event
+        description: Transfers into this player during the current gameweek, per the FPL API.
+      - name: transfers_out_event
+        description: Transfers out of this player during the current gameweek, per the FPL API.
+      - name: net_transfers_event
+        description: transfers_in_event minus transfers_out_event.
+      - name: cost_change_event
+        description: >
+          Net price change since the current gameweek started, per the FPL API — resets each
+          gameweek, unlike price_change which is diffed fetch-to-fetch against no fixed baseline.
+      - name: cost_change_start
+        description: Net price change since the season started, per the FPL API.
+      - name: form
+        description: >
+          FPL's rolling average points over recent matches as of this snapshot. Correctly 0
+          for every player pre-GW1.
+      - name: status
+        description: >
+          Player availability at this snapshot: a=available, i=injured, d=doubtful,
+          s=suspended, n=not available (e.g. ineligible to face parent club), u=unavailable (left the league) — unlike slvr__players, u is NOT
+          filtered out here since this model tracks every snapshot, not just current state.
+        tests:
+          - accepted_values:
+              arguments:
+                values: ["a", "i", "d", "s", "n", "u"]
+      - name: status_description
+        description: Human-readable form of status (Available/Injured/Doubtful/Suspended/Not available/Unavailable).
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Available", "Injured", "Doubtful", "Suspended", "Not available", "Unavailable"]
+    tests:
+      - unique:
+          column_name: "player_id || '-' || fetched_at"
+
+  - name: slvr__my_team
+    description: >
+      Single-row team summary — conformed, bank/squad_value converted from tenths-of-a-million
+      to £m. Personal data, not shared/public.
+    columns:
+      - name: team_id
+        description: FPL team (entry) ID.
+        tests:
+          - unique
+          - not_null
+
+  - name: slvr__my_team_season_history
+    description: One row per season this manager has played.
+    columns:
+      - name: season_name
+        description: e.g. "2025/26".
+        tests:
+          - unique
+          - not_null
+
+  - name: slvr__my_team_gameweek_history
+    description: >
+      One row per gameweek already played this season, bank/squad_value converted to £m.
+      Correctly empty until GW1 is played.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "team_id || '-' || gameweek"
+
+  - name: slvr__my_team_transfers
+    description: >
+      One row per transfer ever made, player_in_cost/player_out_cost converted to £m.
+      Correctly empty until the first transfer is made.
+    columns:
+      - name: player_in_id
+        description: FK to slvr__players.player_id — the player transferred in.
+      - name: player_out_id
+        description: FK to slvr__players.player_id — the player transferred out.
+
+  - name: slvr__my_team_picks
+    description: >
+      One row per player per gameweek squad selection, bank/squad_value converted to £m.
+      Correctly empty until GW1 is played.
+    columns:
+      - name: gameweek
+        description: FPL gameweek number.
+        tests:
+          - not_null
+      - name: player_id
+        description: FK to slvr__players.player_id.
+        tests:
+          - not_null
+    tests:
+      - unique:
+          column_name: "team_id || '-' || gameweek || '-' || player_id"
+
+unit_tests:
+  - name: test_slvr__player_price_history_diffs_consecutive_snapshots
+    description: >
+      Price/ownership changes and days_since_last_fetch are computed against each player's own
+      immediately-preceding snapshot, not some fixed baseline.
+    model: slvr__player_price_history
+    given:
+      - input: ref('brnz__player_snapshot_history')
+        rows:
+          - player_id: 1
+            fetched_at: "2026-08-01 00:00:00+00"
+            now_cost: 50
+            selected_by_percent: 10.0
+          - player_id: 1
+            fetched_at: "2026-08-02 12:00:00+00"
+            now_cost: 55
+            selected_by_percent: 12.0
+    expect:
+      rows:
+        - player_id: 1
+          fetched_at: "2026-08-01 00:00:00+00"
+          price: 5.0
+          prev_price: null
+          price_change: null
+          price_change_direction: null
+          ownership_change: null
+          days_since_last_fetch: null
+        - player_id: 1
+          fetched_at: "2026-08-02 12:00:00+00"
+          price: 5.5
+          prev_price: 5.0
+          price_change: 0.5
+          price_change_direction: "rise"
+          ownership_change: 2.0
+          days_since_last_fetch: "1.50"

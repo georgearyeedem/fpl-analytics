@@ -1,0 +1,255 @@
+title: Squad overview
+notes: >
+  Migrated 2026-09-16 from Metabase's "FPL Squad Overview" dashboard (same 10 cards,
+  same order): projected points for your real squad and the optimizer account,
+  both squads player by player, per-player predicted vs actual for a gameweek,
+  transfer suggestions, and the optimizer's predicted vs actual by gameweek.
+source: fpl
+
+variables:
+  gameweek:
+    input: select
+    options:
+      query: played_gameweeks
+
+queries:
+  played_gameweeks: |
+    SELECT DISTINCT gameweek
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE actual_effective_points IS NOT NULL
+    ORDER BY gameweek DESC
+
+  # Squad totals repeat on every player row in both projected views - MAX() just picks one,
+  # the same aggregation the Metabase scorecards used.
+  my_totals: |
+    SELECT
+        MAX(next_gw_number) AS next_gw_number,
+        MAX(squad_total_effective_next_gw_points) AS next_gw_points,
+        MAX(squad_total_effective_points) AS three_gw_points
+    FROM {{ ref('rpt__my_squad_projected') }}
+
+  optimizer_totals: |
+    SELECT
+        MAX(next_gw_number) AS next_gw_number,
+        MAX(squad_total_effective_next_gw_points) AS next_gw_points,
+        MAX(squad_total_effective_points) AS three_gw_points
+    FROM {{ ref('rpt__my_optimizer_projected') }}
+
+  # Squad tables are pivoted on a gameweek label built from the data (next_gw_number and
+  # its +1/+2), so the columns read "Gameweek 5 / 6 / 7" and roll forward on their own each
+  # week. One row per player per column; the pivot keeps first-appearance order, so `ord`
+  # holds the columns in gameweek order (a text sort would put Gameweek 10 before 9).
+  # "Gameweek", not "GW": the table title-cases pivot headers, and "GW5" renders as "Gw5".
+  my_squad: |
+    WITH p AS (
+        SELECT
+            web_name AS player, position_short AS pos, team_name AS team, price,
+            CASE WHEN is_starting THEN 'XI' ELSE 'Bench' END AS role,
+            CASE WHEN is_captain THEN 'C' WHEN is_vice_captain THEN 'VC' ELSE '' END AS armband,
+            is_starting, next_gw_number, next_gw_plus_1_number, next_gw_plus_2_number,
+            effective_next_gw_points, effective_next_gw_plus_1_points,
+            effective_next_gw_plus_2_points, effective_points
+        FROM {{ ref('rpt__my_squad_projected') }}
+    ),
+    by_gw AS (
+        SELECT p.*, 1 AS ord, 'Gameweek ' || next_gw_number AS gameweek, effective_next_gw_points AS points FROM p
+        UNION ALL SELECT p.*, 2, 'Gameweek ' || next_gw_plus_1_number, effective_next_gw_plus_1_points FROM p
+        UNION ALL SELECT p.*, 3, 'Gameweek ' || next_gw_plus_2_number, effective_next_gw_plus_2_points FROM p
+        UNION ALL SELECT p.*, 4, 'Gameweek ' || next_gw_number || '–' || next_gw_plus_2_number || ' total', effective_points FROM p
+    )
+    SELECT player, pos, team, price, role, armband, gameweek, points
+    FROM by_gw
+    ORDER BY is_starting DESC, effective_points DESC, player, ord
+
+  optimizer_squad: |
+    WITH p AS (
+        SELECT
+            web_name AS player, position_short AS pos, team_name AS team, price,
+            CASE WHEN is_starting THEN 'XI' ELSE 'Bench' END AS role,
+            CASE WHEN is_captain THEN 'C' WHEN is_vice_captain THEN 'VC' ELSE '' END AS armband,
+            is_starting, next_gw_number, next_gw_plus_1_number, next_gw_plus_2_number,
+            effective_next_gw_points, effective_next_gw_plus_1_points,
+            effective_next_gw_plus_2_points, effective_points
+        FROM {{ ref('rpt__my_optimizer_projected') }}
+    ),
+    by_gw AS (
+        SELECT p.*, 1 AS ord, 'Gameweek ' || next_gw_number AS gameweek, effective_next_gw_points AS points FROM p
+        UNION ALL SELECT p.*, 2, 'Gameweek ' || next_gw_plus_1_number, effective_next_gw_plus_1_points FROM p
+        UNION ALL SELECT p.*, 3, 'Gameweek ' || next_gw_plus_2_number, effective_next_gw_plus_2_points FROM p
+        UNION ALL SELECT p.*, 4, 'Gameweek ' || next_gw_number || '–' || next_gw_plus_2_number || ' total', effective_points FROM p
+    )
+    SELECT player, pos, team, price, role, armband, gameweek, points
+    FROM by_gw
+    ORDER BY is_starting DESC, effective_points DESC, player, ord
+
+  # The Metabase bar charts plotted every gameweek's rows on one player axis, so bars from
+  # different gameweeks overlapped. Scoped to one gameweek here (latest played by default).
+  my_player_points: |
+    SELECT web_name, 'Predicted' AS series, predicted_effective_points AS points
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+      AND predicted_effective_points IS NOT NULL
+      AND (COALESCE(predicted_effective_points, 0) <> 0 OR COALESCE(actual_effective_points, 0) <> 0)
+    UNION ALL
+    SELECT web_name, 'Actual', actual_effective_points
+    FROM {{ ref('rpt__my_squad_predicted_vs_actual') }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+      AND actual_effective_points IS NOT NULL
+      AND (COALESCE(predicted_effective_points, 0) <> 0 OR COALESCE(actual_effective_points, 0) <> 0)
+    ORDER BY 1, 2 DESC
+
+  # Players with 0 (or no) predicted AND 0 (or no) actual points are left out of both
+  # per-player charts - they draw no bar at all, only an empty axis label.
+  optimizer_player_points: |
+    SELECT web_name, 'Predicted' AS series, predicted_effective_points AS points
+    FROM {{ ref('rpt__optimizer_squad_predicted_vs_actual') }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+      AND predicted_effective_points IS NOT NULL
+      AND (COALESCE(predicted_effective_points, 0) <> 0 OR COALESCE(actual_effective_points, 0) <> 0)
+    UNION ALL
+    SELECT web_name, 'Actual', actual_effective_points
+    FROM {{ ref('rpt__optimizer_squad_predicted_vs_actual') }}
+    WHERE gameweek = COALESCE({{ gameweek }}, (SELECT MAX(gameweek) FROM {{ ref('rpt__my_squad_predicted_vs_actual') }} WHERE actual_effective_points IS NOT NULL))
+      AND actual_effective_points IS NOT NULL
+      AND (COALESCE(predicted_effective_points, 0) <> 0 OR COALESCE(actual_effective_points, 0) <> 0)
+    ORDER BY 1, 2 DESC
+
+  transfer_suggestions: |
+    SELECT
+        t.team_name AS squad,
+        s.out_web_name, s.position_short, s.out_price, s.out_sell_price, s.out_projected_points,
+        s.suggestion_rank, s.in_web_name, s.in_team_name, s.in_price,
+        s.in_projected_points, s.points_improvement,
+        s.points_improvement_after_hit,
+        CASE WHEN s.worth_it_after_hit THEN 'Yes' ELSE 'No' END AS worth_it
+    FROM {{ ref('rpt__my_transfer_suggestions') }} AS s
+    LEFT JOIN {{ ref('dim__my_team') }} AS t ON t.team_label = s.team_label
+    ORDER BY squad, s.points_improvement DESC, s.suggestion_rank
+
+  optimizer_predicted_vs_actual: |
+    SELECT
+        gameweek, predicted_points, predicted_captain,
+        actual_points_before_hits, transfer_cost, actual_points_after_hits,
+        actual_captain, points_difference
+    FROM {{ ref('rpt__optimizer_predicted_vs_actual') }}
+    ORDER BY gameweek DESC
+
+charts:
+  k_my_next:
+    label: Your squad, next GW
+    query: my_totals
+    type: kpi
+    value: next_gw_points
+    style: {value: {format: .1f}}
+  k_my_three:
+    label: Your squad, next 3 GWs
+    query: my_totals
+    type: kpi
+    value: three_gw_points
+    style: {value: {format: .1f}}
+  k_opt_next:
+    label: Optimizer squad, next GW
+    query: optimizer_totals
+    type: kpi
+    value: next_gw_points
+    style: {value: {format: .1f}}
+  k_opt_three:
+    label: Optimizer squad, next 3 GWs
+    query: optimizer_totals
+    type: kpi
+    value: three_gw_points
+    style: {value: {format: .1f}}
+
+  my_squad_table:
+    title: Your squad - projected
+    query: my_squad
+    type: table
+    rows: [player, pos, team, price, role, armband]
+    columns: [gameweek]
+    values: [points]
+    style:
+      columns: &squad_columns
+        price: {format: .1f}
+        points: {format: .1f}
+
+  optimizer_squad_table:
+    title: Optimizer squad - projected
+    query: optimizer_squad
+    type: table
+    rows: [player, pos, team, price, role, armband]
+    columns: [gameweek]
+    values: [points]
+    style:
+      columns: *squad_columns
+
+  my_player_chart:
+    title: Your squad - points by player, predicted vs actual
+    query: my_player_points
+    type: bar
+    x: web_name
+    y: points
+    color: series
+    height: 320
+    style:
+      stack: none
+
+  optimizer_player_chart:
+    title: Optimizer squad - points by player, predicted vs actual
+    query: optimizer_player_points
+    type: bar
+    x: web_name
+    y: points
+    color: series
+    height: 320
+    style:
+      stack: none
+
+  transfer_table:
+    title: Transfer suggestions
+    query: transfer_suggestions
+    type: table
+    style:
+      columns:
+        squad: {label: Squad}
+        out_web_name: {label: Out}
+        position_short: {label: Pos}
+        out_price: {label: Out price, format: .1f, align: right}
+        out_sell_price: {label: Sells for, format: .1f, align: right}
+        out_projected_points: {label: Out pts, format: .1f, align: right}
+        suggestion_rank: {label: Rank, format: integer, align: right}
+        in_web_name: {label: In}
+        in_team_name: {label: In team}
+        in_price: {label: In price, format: .1f, align: right}
+        in_projected_points: {label: In pts, format: .1f, align: right}
+        points_improvement: {label: Gain, format: +.1f, align: right}
+        points_improvement_after_hit: {label: Gain after hit, format: +.1f, align: right}
+        worth_it: {label: Worth a hit}
+
+  optimizer_pva_table:
+    title: Optimizer - predicted vs actual by gameweek
+    query: optimizer_predicted_vs_actual
+    type: table
+    style:
+      columns:
+        gameweek: {label: GW, format: integer, align: right}
+        predicted_points: {label: Predicted, format: .1f, align: right}
+        predicted_captain: {label: Pred. captain}
+        actual_points_before_hits: {label: Actual, format: integer, align: right}
+        transfer_cost: {label: Hits, format: integer, align: right}
+        actual_points_after_hits: {label: Actual after hits, format: integer, align: right}
+        actual_captain: {label: Actual captain}
+        points_difference: {label: Diff, format: +.1f, align: right}
+
+# Same order as the Metabase dashboard, but the three wide tables get a full-width row each -
+# side by side at half width their columns wrapped mid-word.
+rows:
+  - cols: [k_my_next, k_my_three, k_opt_next, k_opt_three]
+  - my_squad_table
+  - optimizer_squad_table
+  - cols:
+      - width: "50%"
+        rows: [my_player_chart]
+      - width: "50%"
+        rows: [optimizer_player_chart]
+  - transfer_table
+  - optimizer_pva_table
